@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Page
     x:Class="WindowsPowerTools.Pages.SettingsPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -135,7 +135,7 @@
                     </Grid>
                 </Border>
 
-                <!-- 高级模式卡片 -->
+                <!-- 内核开关卡片 -->
                 <Border
                     Padding="16,14"
                     CornerRadius="14"
@@ -160,7 +160,8 @@
                             <TextBlock
                                 x:Name="AdvancedCardDescription"
                                 Style="{ThemeResource CaptionTextBlockStyle}"
-                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextWrapping="Wrap" />
                         </StackPanel>
 
                         <ToggleSwitch
@@ -172,7 +173,7 @@
                     </Grid>
                 </Border>
 
-                <!-- 高级子项：启动时自动加载驱动（仅高级模式开启时可操作） -->
+                <!-- 内核子项：启动时自动加载驱动（仅内核开关开启时显示） -->
                 <Border
                     x:Name="AutoLoadDriverCard"
                     Margin="24,0,0,0"

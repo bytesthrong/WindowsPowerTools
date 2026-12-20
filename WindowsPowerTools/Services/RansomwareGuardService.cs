@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
@@ -25,7 +27,6 @@ namespace WindowsPowerTools.Services
 
         private static readonly object Sync = new();
         private static readonly List<string> BaitFiles = new();
-        private static readonly HashSet<uint> TrustedProcesses = new();
 
         private static Timer? _timer;
         private static volatile bool _active;
@@ -37,7 +38,7 @@ namespace WindowsPowerTools.Services
         public static bool IsActive => _active;
 
         /// <summary>
-        /// 按设置同步防护状态：仅在高级模式 + 开关打开 + 驱动运行时启动，其余情况停止。
+        /// 按设置同步防护状态：仅在内核开关 + 开关打开 + 驱动运行时启动，其余情况停止。
         /// </summary>
         public static void SyncWithSettings()
         {
@@ -51,7 +52,7 @@ namespace WindowsPowerTools.Services
             // 放到后台线程执行，避免启动后首次同步时把 UI 线程卡住
             _ = Task.Run(() =>
             {
-                if (!AppSettings.AdvancedMode
+                if (!AppSettings.KernelEnabled
                     || !AppSettings.RansomwareProtectionEnabled
                     || !DriverClient.IsDriverRunning())
                 {
@@ -75,6 +76,12 @@ namespace WindowsPowerTools.Services
                     return true;
                 }
 
+                if (!AppSettings.KernelEnabled)
+                {
+                    message = Localization.T("RansomwareAdvancedRequired");
+                    return false;
+                }
+
                 if (!DriverClient.IsWindows10OrLater)
                 {
                     message = Localization.T("RansomwareNeedWindows10");
@@ -94,6 +101,9 @@ namespace WindowsPowerTools.Services
                 }
 
                 uint self = (uint)Environment.ProcessId;
+                int registered = 0;
+                DriverCallState lastState = DriverCallState.Success;
+                int lastStatus = 0;
                 foreach (string file in BaitFiles)
                 {
                     if (!FileFilterService.TryToNtPath(file, out string ntPath))
@@ -101,7 +111,11 @@ namespace WindowsPowerTools.Services
                         continue;
                     }
 
-                    DriverClient.AddRansomwareBait(ntPath, out _);
+                    lastState = DriverClient.AddRansomwareBait(ntPath, out lastStatus);
+                    if (lastState == DriverCallState.Success)
+                    {
+                        registered++;
+                    }
                 }
 
                 DriverClient.SetRansomwareEnabled(true, self, out _);
@@ -109,6 +123,13 @@ namespace WindowsPowerTools.Services
                 // 内核冻结后尽快弹窗（200ms 轮询一次告警）
                 _timer = new Timer(PollAlerts, null, 200, 200);
                 AppLog.Operation($"勒索病毒防护：已启动，诱饵文件 {BaitFiles.Count} 个");
+
+                // 诱饵登记失败时检测形同虚设，必须暴露出来
+                if (registered == 0)
+                {
+                    AppLog.Error(
+                        $"勒索病毒防护：诱饵登记全部失败（驱动 {lastStatus:X8}），检测不会生效");
+                }
                 return true;
             }
         }
@@ -461,13 +482,6 @@ namespace WindowsPowerTools.Services
                         continue;
                     }
 
-                    if (TrustedProcesses.Contains(alert.ProcessId))
-                    {
-                        DriverClient.SetFrozen(alert.ProcessId, false, out _);
-                        DriverClient.ReleaseRansomware(alert.ProcessId, out _);
-                        continue;
-                    }
-
                     ShowAlert(alert);
                     waitingForUser = true;
                     return;
@@ -483,8 +497,42 @@ namespace WindowsPowerTools.Services
             }
         }
 
-        /// <summary>在界面线程弹出独立的 WinUI 询问窗口（不显示主界面）。</summary>
+        /// <summary>
+        /// 弹出询问：优先切到高隔离安全桌面（独立桌面 + 独立告警进程，其他窗口不可见、输入被隔离）；
+        /// 安全桌面不可用时回退到进程内的全屏遮罩窗口。
+        /// </summary>
         private static void ShowAlert(RansomwareAlert alert)
+        {
+            var thread = new Thread(() =>
+            {
+                RansomwareAction? choice = null;
+                try
+                {
+                    choice = SecureDesktopAlertHost.TryShow(alert.ProcessId);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Error("勒索病毒防护：安全桌面告警失败", ex);
+                }
+
+                if (choice.HasValue)
+                {
+                    Resolve(alert.ProcessId, choice.Value);
+                    return;
+                }
+
+                ShowOverlayAlert(alert);
+            })
+            {
+                IsBackground = true,
+                Name = "RansomwareAlert",
+            };
+
+            thread.Start();
+        }
+
+        /// <summary>回退方案：在界面线程弹出独立的 WinUI 全屏遮罩窗口（不显示主界面）。</summary>
+        private static void ShowOverlayAlert(RansomwareAlert alert)
         {
             var dispatcher = App.MainWindow?.DispatcherQueue;
             if (dispatcher is null || !dispatcher.TryEnqueue(() =>
@@ -502,10 +550,10 @@ namespace WindowsPowerTools.Services
 
                     var window = new RansomwareAlertWindow(alert.ProcessId);
                     _alertWindow = window;
-                    window.Resolved += block =>
+                    window.Resolved += action =>
                     {
                         _alertWindow = null;
-                        Resolve(alert.ProcessId, block);
+                        Resolve(alert.ProcessId, action);
                     };
                     window.Closed += (_, _) =>
                     {
@@ -513,7 +561,7 @@ namespace WindowsPowerTools.Services
                         if (_alertWindow == window)
                         {
                             _alertWindow = null;
-                            Resolve(alert.ProcessId, block: false);
+                            Resolve(alert.ProcessId, RansomwareAction.Allow);
                         }
                     };
                     window.Activate();
@@ -534,34 +582,130 @@ namespace WindowsPowerTools.Services
             }
         }
 
-        private static void Resolve(uint processId, bool block)
+        private static void Resolve(uint processId, RansomwareAction action)
         {
-            AppLog.Operation($"勒索病毒防护：PID {processId} 选择{(block ? "拦截" : "放行")}");
+            AppLog.Operation(
+                $"勒索病毒防护：PID {processId} 选择{action switch { RansomwareAction.Allow => "放行", RansomwareAction.Block => "拦截", _ => "阻止并隔离" }}");
 
-            if (block)
+            if (action == RansomwareAction.Allow)
             {
-                if (DriverClient.TerminateProcess(processId, ProcessKillMethod.ZwTerminateProcess, out _)
-                    != DriverCallState.Success)
+                // 每次都独立判断，不记住任何"已放行"的进程
+                DriverClient.SetFrozen(processId, false, out _);
+                DriverClient.ReleaseRansomware(processId, out _);
+                Interlocked.Exchange(ref _handlingAlert, 0);
+                return;
+            }
+
+            // 结束进程之前先拿到二进制路径，进程死后就无法再解析了
+            string? imagePath = action == RansomwareAction.BlockAndQuarantine
+                ? TryGetProcessPath(processId)
+                : null;
+
+            if (DriverClient.TerminateProcess(processId, ProcessKillMethod.ZwTerminateProcess, out _)
+                != DriverCallState.Success)
+            {
+                try
                 {
-                    try
-                    {
-                        using Process process = Process.GetProcessById((int)processId);
-                        process.Kill();
-                    }
-                    catch
-                    {
-                        // 进程可能已经退出
-                    }
+                    using Process process = Process.GetProcessById((int)processId);
+                    process.Kill();
+                }
+                catch
+                {
+                    // 进程可能已经退出
                 }
             }
-            else
+
+            if (action == RansomwareAction.BlockAndQuarantine && !string.IsNullOrEmpty(imagePath))
             {
-                TrustedProcesses.Add(processId);
-                DriverClient.SetFrozen(processId, false, out _);
+                MoveToRecycleBin(imagePath);
             }
 
             DriverClient.ReleaseRansomware(processId, out _);
             Interlocked.Exchange(ref _handlingAlert, 0);
         }
+
+        private static string? TryGetProcessPath(uint processId)
+        {
+            try
+            {
+                using Process process = Process.GetProcessById((int)processId);
+                return process.MainModule?.FileName;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 把二进制移入回收站：优先走 Shell 的回收站删除（可还原）；
+        /// 文件仍被占用时退回内核强制删除，保证二进制不会留在原地。
+        /// </summary>
+        private static void MoveToRecycleBin(string path)
+        {
+            try
+            {
+                if (RecycleFile(path))
+                {
+                    AppLog.Operation($"勒索病毒防护：已移入回收站 {path}");
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("勒索病毒防护：移入回收站失败", ex);
+            }
+
+            if (!FileFilterService.TryToNtPath(path, out string ntPath))
+            {
+                AppLog.Error($"勒索病毒防护：无法解析二进制路径，已放弃隔离 {path}");
+                return;
+            }
+
+            DriverCallState state = DriverClient.ForceDeleteFile(
+                ntPath, out _, out int status, out _, out _);
+            AppLog.Operation(
+                state == DriverCallState.Success
+                    ? $"勒索病毒防护：回收站不可用，已内核删除 {path}"
+                    : $"勒索病毒防护：隔离失败 {path}（{state}，状态 {status:X8}）");
+        }
+
+        /// <summary>调用 Shell 删除接口，带 FOF_ALLOWUNDO 即移入回收站。</summary>
+        private static bool RecycleFile(string path)
+        {
+            // pFrom 需要双 '\0' 结尾
+            string from = path + "\0\0";
+            SHFILEOPSTRUCT operation = new()
+            {
+                wFunc = FoDelete,
+                pFrom = from,
+                fFlags = FofAllowUndo | FofNoConfirmation | FofSilent | FofNoErrorUi | FofNoConfirmMkDir,
+            };
+
+            return SHFileOperationW(ref operation) == 0 && operation.fAnyOperationsAborted == 0;
+        }
+
+        private const uint FoDelete = 3;
+        private const ushort FofSilent = 0x0004;
+        private const ushort FofNoConfirmation = 0x0010;
+        private const ushort FofAllowUndo = 0x0040;
+        private const ushort FofNoConfirmMkDir = 0x0200;
+        private const ushort FofNoErrorUi = 0x0400;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct SHFILEOPSTRUCT
+        {
+            public nint hwnd;
+            public uint wFunc;
+            public string pFrom;
+            public string? pTo;
+            public ushort fFlags;
+            public int fAnyOperationsAborted;
+            public nint hNameMappings;
+            public string? lpszProgressTitle;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHFileOperationW(ref SHFILEOPSTRUCT operation);
     }
 }

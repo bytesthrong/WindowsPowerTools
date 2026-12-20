@@ -1,4 +1,4 @@
-﻿﻿﻿using System;
+using System;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -25,12 +25,15 @@ namespace WindowsPowerTools.Pages
 
         private ProgrammerTab _tab = ProgrammerTab.Window;
 
+        /// <summary>等待页面就绪后再定位的路径（外部请求「在文件视图查看」）。</summary>
+        private string? _pendingFilePath;
+
         public ProgrammerPage()
         {
             InitializeComponent();
 
             ApplyLanguage();
-            ApplyTab();
+            ApplyKernelVisibility();
 
             WindowView.OpenProcessRequested += OnOpenProcessRequested;
             ProcessView.ShowProcessWindowsRequested += OnShowProcessWindowsRequested;
@@ -66,6 +69,11 @@ namespace WindowsPowerTools.Pages
         /// <summary>进程页「查看线程」：切到线程标签并按 PID 枚举。</summary>
         private void OnShowProcessThreadsRequested(uint processId)
         {
+            if (!AppSettings.KernelEnabled)
+            {
+                return;
+            }
+
             SelectTab(ProgrammerTab.Thread);
 
             // 等线程视图从隐藏变为可见并完成布局后再枚举
@@ -75,6 +83,11 @@ namespace WindowsPowerTools.Pages
         /// <summary>进程页「查看进程内存」：切到内存标签并列出该进程的全部内存区域。</summary>
         private void OnShowProcessMemoryRequested(uint processId)
         {
+            if (!AppSettings.KernelEnabled)
+            {
+                return;
+            }
+
             SelectTab(ProgrammerTab.Memory);
             DispatcherQueue.TryEnqueue(() => _ = MemoryView.LoadProcessMemoryAsync(processId));
         }
@@ -82,6 +95,11 @@ namespace WindowsPowerTools.Pages
         /// <summary>进程页「搜索进程内存」：切到内存标签并打开全进程搜索面板。</summary>
         private void OnShowProcessSearchRequested(uint processId)
         {
+            if (!AppSettings.KernelEnabled)
+            {
+                return;
+            }
+
             SelectTab(ProgrammerTab.Memory);
             DispatcherQueue.TryEnqueue(() => MemoryView.OpenProcessSearch(processId));
         }
@@ -89,6 +107,11 @@ namespace WindowsPowerTools.Pages
         /// <summary>线程页「跳转到内存」：切到内存标签，加载该进程内存并定位到指定范围。</summary>
         private void OnThreadJumpToMemoryRequested(uint processId, ulong start, ulong end)
         {
+            if (!AppSettings.KernelEnabled)
+            {
+                return;
+            }
+
             SelectTab(ProgrammerTab.Memory);
             DispatcherQueue.TryEnqueue(async () =>
             {
@@ -104,6 +127,37 @@ namespace WindowsPowerTools.Pages
             DispatcherQueue.TryEnqueue(() => _ = FileView.NavigateToPathAsync(path));
         }
 
+        /// <summary>外部请求（资源管理器「在「文件」视图查看」）：切到文件标签并定位到该路径。</summary>
+        public void ShowFilePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+
+            _pendingFilePath = path;
+            SelectTab(ProgrammerTab.File);
+
+            if (IsLoaded)
+            {
+                NavigatePendingFilePath();
+            }
+        }
+
+        /// <summary>页面已就绪时把待定位的路径交给文件视图。</summary>
+        private void NavigatePendingFilePath()
+        {
+            string? path = _pendingFilePath;
+            _pendingFilePath = null;
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+
+            // 等文件视图从隐藏变为可见并完成布局后再导航
+            DispatcherQueue.TryEnqueue(() => _ = FileView.NavigateToPathAsync(path));
+        }
+
         private void OnLoaded(object sender, RoutedEventArgs e)
         {
             Localization.LanguageChanged += ApplyLanguage;
@@ -111,8 +165,11 @@ namespace WindowsPowerTools.Pages
             // 页面被缓存，离开期间语言可能已切换，重新进入时需要重新套用文案
             ApplyLanguage();
 
-            // 离开页面时各视图会停掉刷新定时器，重新进入要按当前标签恢复
-            ApplyTab();
+            // 离开页面时各视图会停掉刷新定时器，重新进入要按当前标签与内核开关恢复
+            ApplyKernelVisibility();
+
+            // 页面首次就绪时补做外部请求的路径定位
+            NavigatePendingFilePath();
         }
 
         private void OnUnloaded(object sender, RoutedEventArgs e)
@@ -138,11 +195,11 @@ namespace WindowsPowerTools.Pages
         }
 
         /// <summary>
-        /// 刷新驱动按钮：仅 Win10 及以上显示；驱动已加载时显示「卸载驱动」。
+        /// 刷新驱动按钮：仅内核开关开启且为 Win10 及以上时显示；驱动已加载时显示「卸载驱动」。
         /// </summary>
         private void UpdateDriverButtonState()
         {
-            if (!DriverClient.IsWindows10OrLater)
+            if (!DriverClient.IsWindows10OrLater || !AppSettings.KernelEnabled)
             {
                 LoadDriverButton.Visibility = Visibility.Collapsed;
                 return;
@@ -311,6 +368,11 @@ namespace WindowsPowerTools.Pages
 
         private void SelectTab(ProgrammerTab tab)
         {
+            if (!AppSettings.KernelEnabled && tab is ProgrammerTab.Thread or ProgrammerTab.Memory)
+            {
+                tab = ProgrammerTab.Window;
+            }
+
             _tab = tab;
             ApplyTab();
 
@@ -341,6 +403,30 @@ namespace WindowsPowerTools.Pages
             // 只有当前标签页才跑每秒刷新，隐藏的标签不枚举也不重建列表
             ProcessView.SetActive(_tab == ProgrammerTab.Process);
             WindowView.SetActive(_tab == ProgrammerTab.Window);
+        }
+
+        /// <summary>
+        /// 按内核开关刷新程序员页：关闭时隐藏「线程」「内存」这两个完全依赖驱动的标签，
+        /// 以及各视图里的内核按钮和菜单；不依赖驱动的进程、窗口、文件功能保留。
+        /// </summary>
+        public void ApplyKernelVisibility()
+        {
+            bool kernel = AppSettings.KernelEnabled;
+            Visibility visibility = kernel ? Visibility.Visible : Visibility.Collapsed;
+            ThreadTab.Visibility = visibility;
+            MemoryTab.Visibility = visibility;
+
+            // 正在看内核专用标签时把开关关掉，先回到不依赖驱动的窗口标签
+            if (!kernel && _tab is ProgrammerTab.Thread or ProgrammerTab.Memory)
+            {
+                _tab = ProgrammerTab.Window;
+            }
+
+            ProcessView.ApplyKernelVisibility();
+            WindowView.ApplyKernelVisibility();
+            FileView.ApplyKernelVisibility();
+            UpdateDriverButtonState();
+            ApplyTab();
         }
 
         private void SetTabStyle(ToggleButton tab, bool selected)

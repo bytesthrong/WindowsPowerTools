@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
@@ -268,7 +268,7 @@ namespace WindowsPowerTools.Services
                     return;
                 }
 
-                if (!AppSettings.AdvancedMode || !DriverClient.IsDriverRunning())
+                if (!AppSettings.KernelEnabled || !DriverClient.IsDriverRunning())
                 {
                     AppLog.Debug("特殊窗口绿框：驱动不可用，使用普通层级");
                     return;

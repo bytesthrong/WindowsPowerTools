@@ -62,6 +62,27 @@ namespace WindowsPowerTools.Services
             }
         }
 
+        /// <summary>去掉 Windows 11 给窗口加的 1 像素系统描边（系统自己画的，不在 XAML 里）。</summary>
+        public static void RemoveSystemBorder(Window window)
+        {
+            try
+            {
+                nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
+                if (hwnd == 0)
+                {
+                    return;
+                }
+
+                // DWMWA_BORDER_COLOR = 34，DWMWA_COLOR_NONE = 0xFFFFFFFE
+                int none = unchecked((int)0xFFFFFFFE);
+                DwmSetWindowAttribute(hwnd, 34, ref none, sizeof(int));
+            }
+            catch
+            {
+                // Windows 10 等不支持该属性时忽略
+            }
+        }
+
         /// <summary>让无边框窗口保留 Windows 11 的圆角效果。</summary>
         public static void ApplyRoundedCorners(Window window)
         {

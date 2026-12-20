@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿using System;
+﻿using System;
 using System.Collections.Generic;
 using Microsoft.UI.Xaml;
 using WindowsPowerTools.Pages;
@@ -103,6 +103,15 @@ namespace WindowsPowerTools
             AppSettings.Load();
             Localization.Current = AppSettings.Language;
 
+            // 安全桌面告警助手：本进程由勒索病毒防护启动在独立桌面上，只显示询问窗口，
+            // 退出码表示用户选择（0 放行 / 1 拦截），不参与单实例
+            if (SecureDesktopAlertHost.TryGetAlertTarget(
+                    Environment.GetCommandLineArgs(), out uint alertProcessId))
+            {
+                RansomwareAlertWindow.RunStandalone(alertProcessId);
+                return;
+            }
+
             // 资源管理器「强制删除」入口：用独立 WinUI 窗口完成确认与删除，不参与单实例
             if (FileContextMenuService.TryGetForceDeleteTargets(
                     Environment.GetCommandLineArgs(), out List<string> forceDeletePaths))
@@ -120,6 +129,14 @@ namespace WindowsPowerTools
                 }
 
                 return;
+            }
+
+            // 资源管理器「在「文件」视图查看」入口：先把目标记到请求文件，
+            // 由已运行的实例（或本次启动的主实例）在界面就绪后跳转
+            if (FileContextMenuService.TryGetOpenInFileViewTargets(
+                    Environment.GetCommandLineArgs(), out List<string> viewTargets))
+            {
+                FileContextMenuService.WriteFileViewRequest(viewTargets);
             }
 
             // 打开时先做阻塞式多实例检测：已有实例则切到它的界面并退出本次启动
@@ -158,6 +175,9 @@ namespace WindowsPowerTools
                 MainWindow.DispatcherQueue,
                 MainWindow.ShowFromOtherInstance,
                 MainWindow.ExitFromOtherInstance);
+
+            // 本次启动即主实例：处理启动前记下的「在「文件」视图查看」请求
+            MainWindow.TryOpenPendingFileViewRequest();
         }
 
         /// <summary>命令行是否包含 <c>--startup</c>（由开机自启动的计划任务写入）。</summary>

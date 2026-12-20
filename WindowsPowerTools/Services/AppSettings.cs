@@ -1,9 +1,10 @@
-﻿﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.UI.Xaml;
 
 namespace WindowsPowerTools.Services
@@ -25,6 +26,9 @@ namespace WindowsPowerTools.Services
 
         /// <summary>条目图标（Segoe Fluent Icons 字形）。</summary>
         public string Glyph { get; set; } = string.Empty;
+
+        /// <summary>是否属于内核功能：内核开关关闭时，搜索和侧边栏过滤都不显示它。</summary>
+        public bool KernelOnly { get; init; }
 
         /// <summary>当前语言下用于展示的名称。</summary>
         public string Name => Localization.Current == Localization.English ? En : Zh;
@@ -96,14 +100,17 @@ namespace WindowsPowerTools.Services
             set => _model.MinimizeToTray = value;
         }
 
-        /// <summary>高级模式：打开后侧边栏才显示「程序员」入口。</summary>
-        public static bool AdvancedMode
+        /// <summary>
+        /// 内核开关：打开后才显示、允许使用所有基于内核驱动的功能。
+        /// 配置字段仍沿用 advancedMode，旧配置文件无需迁移。
+        /// </summary>
+        public static bool KernelEnabled
         {
             get => _model.AdvancedMode;
             set => _model.AdvancedMode = value;
         }
 
-        /// <summary>启动时是否自动加载内核驱动（仅在开启高级模式时执行）。</summary>
+        /// <summary>启动时是否自动加载内核驱动（仅在开启内核功能时执行）。</summary>
         public static bool AutoLoadDriver
         {
             get => _model.AutoLoadDriver;
@@ -134,14 +141,14 @@ namespace WindowsPowerTools.Services
             set => _model.KillHungWindowEnabled = value;
         }
 
-        /// <summary>是否在资源管理器文件右键菜单中加入「强制删除」。</summary>
+        /// <summary>是否在资源管理器文件右键菜单中加入「强制删除」与「在文件视图查看」。</summary>
         public static bool ForceDeleteContextMenuEnabled
         {
             get => _model.ForceDeleteContextMenuEnabled;
             set => _model.ForceDeleteContextMenuEnabled = value;
         }
 
-        /// <summary>是否启用「勒索病毒防护」（需要内核驱动，仅在高级模式下提供）。</summary>
+        /// <summary>是否启用「勒索病毒防护」（需要内核驱动，仅在开启内核功能时提供）。</summary>
         public static bool RansomwareProtectionEnabled
         {
             get => _model.RansomwareProtectionEnabled;
@@ -149,8 +156,7 @@ namespace WindowsPowerTools.Services
         }
 
         /// <summary>结束进程时是否跳过确认对话框（用户勾选「不再提示」）。</summary>
-        public static bool KillConfirmDisabled
-        {
+        public static bool KillConfirmDisabled        {
             get => _model.KillConfirmDisabled;
             set => _model.KillConfirmDisabled = value;
         }
@@ -288,6 +294,20 @@ namespace WindowsPowerTools.Services
             set => _model.AiContextLimit = Math.Clamp(value, 8192, 1048576);
         }
 
+        /// <summary>AI 计划浮窗是否展开。</summary>
+        public static bool AiPlanExpanded
+        {
+            get => _model.AiPlanExpanded;
+            set => _model.AiPlanExpanded = value;
+        }
+
+        /// <summary>AI 计划浮窗宽度占对话区宽度的比例，范围 0.18～0.6。</summary>
+        public static double AiPlanWidthRatio
+        {
+            get => _model.AiPlanWidthRatio;
+            set => _model.AiPlanWidthRatio = Math.Clamp(value, 0.18, 0.6);
+        }
+
         /// <summary>「全局唤醒」的快捷键，形如 <c>Ctrl + Alt + W</c>。</summary>
         public static string AiWakeHotkey
         {
@@ -394,6 +414,7 @@ namespace WindowsPowerTools.Services
             new() { Tag = "home", Zh = "首页", En = "Home", Glyph = "\uE80F" },
             new() { Tag = "powertools", Zh = "超级功能", En = "PowerTools", Glyph = "\uE90F" },
             new() { Tag = "programmer", Zh = "程序员", En = "Programmer", Glyph = "\uE756" },
+            new() { Tag = "isolation", Zh = "软件隔离", En = "Software isolation", Glyph = "\uE72E", KernelOnly = true },
             new() { Tag = "ai", Zh = "AI & Agent", En = "AI & Agent", Glyph = "\uE8BD" },
             new() { Tag = "settings", Zh = "设置", En = "Settings", Glyph = "\uE713" },
 
@@ -411,7 +432,7 @@ namespace WindowsPowerTools.Services
             new() { Id = "pngico", Tag = "powertools", Zh = "PNG 转 ICO", En = "Convert PNG to ICO", Glyph = "\uE91B" },
             new() { Tag = "powertools", Zh = "窗口反捕获", En = "Anti-capture window", Glyph = "\uE72E" },
             new() { Tag = "powertools", Zh = "卡死窗口强制关闭", En = "Force-close hung windows", Glyph = "\uE711" },
-            new() { Tag = "powertools", Zh = "文件右键强制删除", En = "Force-delete file context menu", Glyph = "\uE74D" },
+            new() { Tag = "powertools", Zh = "文件右键菜单", En = "File context menu", Glyph = "\uE74D", KernelOnly = true },
 
             // AI & Agent · 功能选项
             new() { Id = "aiword", Tag = "ai", Zh = "AI 单词", En = "AI word", Glyph = "\uE8BD" },
@@ -579,21 +600,33 @@ namespace WindowsPowerTools.Services
             Save();
         }
 
+        // ------------------------------------------------------------------
+        // 软件隔离
+        // ------------------------------------------------------------------
+
+        /// <summary>软件隔离规则（按添加顺序）；空表时自动初始化，配置里缺字段也不会失败。</summary>
+        public static List<IsolationRule> IsolationRules
+        {
+            get
+            {
+                _model.IsolationRules ??= new List<IsolationRule>();
+                return _model.IsolationRules;
+            }
+        }
+
         public static void Load()
         {
             try
             {
-                if (!File.Exists(ConfigPath))
+                if (File.Exists(ConfigPath))
                 {
-                    return;
-                }
+                    SettingsModel? loaded = JsonSerializer.Deserialize<SettingsModel>(
+                        File.ReadAllText(ConfigPath), JsonOptions);
 
-                SettingsModel? loaded = JsonSerializer.Deserialize<SettingsModel>(
-                    File.ReadAllText(ConfigPath), JsonOptions);
-
-                if (loaded is not null)
-                {
-                    _model = loaded.Normalize();
+                    if (loaded is not null)
+                    {
+                        _model = loaded.Normalize();
+                    }
                 }
             }
             catch
@@ -601,6 +634,9 @@ namespace WindowsPowerTools.Services
                 // 配置损坏时使用默认值，不影响启动
                 _model = SettingsModel.CreateDefault();
             }
+
+            // 软件隔离规则单独持久化到 WPT.Isolation.json，便于备份和直接编辑
+            LoadIsolationFile();
         }
 
         public static void Save()
@@ -610,9 +646,60 @@ namespace WindowsPowerTools.Services
                 Directory.CreateDirectory(ConfigDirectory);
                 File.WriteAllText(ConfigPath, JsonSerializer.Serialize(_model, JsonOptions));
             }
-            catch
+            catch (Exception ex)
             {
-                // 写盘失败时忽略，设置仅在本次运行内生效
+                // 设置写盘失败不影响运行，但必须留下记录，避免静默丢失
+                AppLog.Error("保存设置失败", ex);
+            }
+
+            SaveIsolationFile();
+        }
+
+        /// <summary>软件隔离规则的独立配置文件（与设置文件同目录）。</summary>
+        public static string IsolationConfigPath { get; } =
+            Path.Combine(ConfigDirectory, IsolationFileName);
+
+        private const string IsolationFileName = "WPT.Isolation.json";
+
+        /// <summary>把当前隔离规则写入独立配置文件；失败只记录日志。</summary>
+        private static void SaveIsolationFile()
+        {
+            try
+            {
+                Directory.CreateDirectory(ConfigDirectory);
+                File.WriteAllText(
+                    IsolationConfigPath,
+                    JsonSerializer.Serialize(_model.IsolationRules ?? new List<IsolationRule>(), JsonOptions));
+                AppLog.Operation($"软件隔离：配置已保存（{(_model.IsolationRules?.Count ?? 0)} 条规则）");
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("软件隔离：写入配置文件失败", ex);
+            }
+        }
+
+        /// <summary>启动时从独立配置文件恢复隔离规则，文件不存在时保持设置里的内容。</summary>
+        private static void LoadIsolationFile()
+        {
+            try
+            {
+                if (!File.Exists(IsolationConfigPath))
+                {
+                    return;
+                }
+
+                List<IsolationRule>? rules = JsonSerializer.Deserialize<List<IsolationRule>>(
+                    File.ReadAllText(IsolationConfigPath), JsonOptions);
+                if (rules is not null)
+                {
+                    _model.IsolationRules = rules;
+                    _model.IsolationRules.RemoveAll(
+                        rule => rule is null || string.IsNullOrWhiteSpace(rule.ImagePath));
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("软件隔离：读取配置文件失败，沿用设置中的规则", ex);
             }
         }
 
@@ -625,7 +712,7 @@ namespace WindowsPowerTools.Services
 
             public bool MinimizeToTray { get; set; } = true;
 
-            /// <summary>高级模式：默认关闭，打开后显示「程序员」侧边栏入口。</summary>
+            /// <summary>内核开关（字段名沿用旧配置 advancedMode）：默认关闭。</summary>
             public bool AdvancedMode { get; set; }
 
             /// <summary>启动时自动加载内核驱动：默认关闭。</summary>
@@ -688,6 +775,10 @@ namespace WindowsPowerTools.Services
 
             public int AiContextLimit { get; set; } = 131072;
 
+            public bool AiPlanExpanded { get; set; } = true;
+
+            public double AiPlanWidthRatio { get; set; } = 0.32;
+
             public string AiWakeHotkey { get; set; } = "Ctrl + Alt + W";
 
             public bool AiWakeMouseEnabled { get; set; }
@@ -720,6 +811,9 @@ namespace WindowsPowerTools.Services
 
             /// <summary>文件保护规则（路径 + 模式 + 权限位）。</summary>
             public List<ProtectedPathRule> ProtectedFileRules { get; set; } = new();
+
+            /// <summary>软件隔离规则（映像路径 + 匹配范围 + 限制项）。</summary>
+            public List<IsolationRule> IsolationRules { get; set; } = new();
 
             /// <summary>旧版仅记录路径的保护列表：加载时迁移到 ProtectedFileRules。</summary>
             public List<string> ProtectedFilePaths { get; set; } = new();
@@ -757,6 +851,11 @@ namespace WindowsPowerTools.Services
                 if (AiMode is not ("qa" or "agentAsk" or "agentAuto"))
                 {
                     AiMode = "qa";
+                }
+
+                if (double.IsNaN(AiPlanWidthRatio) || AiPlanWidthRatio < 0.18 || AiPlanWidthRatio > 0.6)
+                {
+                    AiPlanWidthRatio = 0.32;
                 }
 
                 if (string.IsNullOrWhiteSpace(PinBorderColor))
@@ -860,6 +959,78 @@ namespace WindowsPowerTools.Services
 
                 ProtectedFilePaths.Clear();
 
+                // 软件隔离：丢掉没有映像路径的条目，并把越界的枚举值纠正回默认
+                IsolationRules ??= new List<IsolationRule>();
+                IsolationRules.RemoveAll(
+                    rule => rule is null || string.IsNullOrWhiteSpace(rule.ImagePath));
+                foreach (IsolationRule rule in IsolationRules)
+                {
+                    rule.Name = (rule.Name ?? string.Empty).Trim();
+                    rule.Summary ??= string.Empty;
+                    rule.ProcessName = (rule.ProcessName ?? string.Empty).Trim();
+                    rule.ImagePath = rule.ImagePath.Trim();
+                    rule.Scope = rule.Scope <= IsolationRule.ScopeSameName ? rule.Scope : IsolationRule.ScopeSameDir;
+                    rule.DiskMode = rule.DiskMode <= IsolationRule.DiskWhitelist ? rule.DiskMode : IsolationRule.DiskOff;
+                    rule.WindowPolicy = rule.WindowPolicy <= IsolationRule.PolicyCustom
+                        ? rule.WindowPolicy
+                        : IsolationRule.PolicyNormal;
+                    rule.ProcessPolicy = rule.ProcessPolicy <= IsolationRule.PolicyCustom
+                        ? rule.ProcessPolicy
+                        : IsolationRule.PolicyNormal;
+
+                    // 旧配置只有路径：按默认权限迁移成带权限的条目，避免丢失老规则
+                    rule.DiskEntries ??= new List<IsolationDiskEntry>();
+                    if (rule.DiskPaths is not null && rule.DiskPaths.Count > 0)
+                    {
+                        foreach (string legacyPath in rule.DiskPaths)
+                        {
+                            if (string.IsNullOrWhiteSpace(legacyPath))
+                            {
+                                continue;
+                            }
+
+                            string trimmed = legacyPath.Trim();
+                            if (rule.DiskEntries.Exists(item => item is not null && string.Equals(
+                                    item.Path, trimmed, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                continue;
+                            }
+
+                            rule.DiskEntries.Add(new IsolationDiskEntry
+                            {
+                                Path = trimmed,
+                                Permissions = IsolationDiskEntry.DefaultPermissions,
+                                IsDirectory = Directory.Exists(trimmed),
+                            });
+                        }
+                    }
+
+                    rule.DiskPaths = null;
+                    rule.DiskEntries.RemoveAll(
+                        item => item is null || string.IsNullOrWhiteSpace(item.Path));
+                    foreach (IsolationDiskEntry entry in rule.DiskEntries)
+                    {
+                        entry.Path = entry.Path.Trim();
+                        entry.Permissions &= IsolationPermissions.All;
+                    }
+
+                    // 未开启磁盘限制时不保留条目；非「自定义」策略不需要状态码
+                    if (rule.DiskMode == IsolationRule.DiskOff)
+                    {
+                        rule.DiskEntries.Clear();
+                    }
+
+                    if (rule.WindowPolicy != IsolationRule.PolicyCustom)
+                    {
+                        rule.WindowStatus = 0;
+                    }
+
+                    if (rule.ProcessPolicy != IsolationRule.PolicyCustom)
+                    {
+                        rule.ProcessStatus = 0;
+                    }
+                }
+
                 ColumnLayouts ??= new Dictionary<string, ColumnLayoutPreference>();
                 foreach (KeyValuePair<string, ColumnLayoutPreference> entry in ColumnLayouts)
                 {
@@ -907,5 +1078,111 @@ namespace WindowsPowerTools.Services
 
         /// <summary>拦截的权限位组合。</summary>
         public int Permissions { get; set; } = DefaultPermissions;
+    }
+
+    /// <summary>
+    /// 一条软件隔离规则：目标映像 + 匹配范围 + 磁盘访问限制 + 遍历窗口 / 进程策略。
+    /// 枚举值与驱动（WPT_ISOLATION_*）保持一致。
+    /// </summary>
+    public sealed class IsolationRule
+    {
+        /// <summary>匹配范围：同目录所有进程。</summary>
+        public const uint ScopeSameDir = 0;
+
+        /// <summary>匹配范围：父目录所有进程。</summary>
+        public const uint ScopeParentDir = 1;
+
+        /// <summary>匹配范围：仅同名进程。</summary>
+        public const uint ScopeSameName = 2;
+
+        /// <summary>磁盘访问限制：关闭。</summary>
+        public const uint DiskOff = 0;
+
+        /// <summary>磁盘访问限制：黑名单（拒绝访问）。</summary>
+        public const uint DiskBlacklist = 1;
+
+        /// <summary>磁盘访问限制：白名单（只允许访问）。</summary>
+        public const uint DiskWhitelist = 2;
+
+        /// <summary>遍历策略：正常（不拦截）。</summary>
+        public const uint PolicyNormal = 0;
+
+        /// <summary>遍历策略：返回拒绝访问。</summary>
+        public const uint PolicyDeny = 1;
+
+        /// <summary>遍历策略：返回空结果。</summary>
+        public const uint PolicyEmpty = 2;
+
+        /// <summary>遍历策略：返回自定义 NTSTATUS。</summary>
+        public const uint PolicyCustom = 3;
+
+        /// <summary>规则是否启用：关闭后不下发到内核驱动。</summary>
+        public bool Enabled { get; set; } = true;
+
+        /// <summary>规则名称（必填，最长 64）。</summary>
+        public string Name { get; set; } = "";
+
+        /// <summary>规则概要（可选，最长 200）。</summary>
+        public string Summary { get; set; } = "";
+
+        /// <summary>目标映像路径（DOS 路径，如 C:\Tools\app.exe）。</summary>
+        public string ImagePath { get; set; } = "";
+
+        /// <summary>目标进程名（不含扩展名，仅用于界面展示）。</summary>
+        public string ProcessName { get; set; } = "";
+
+        /// <summary>匹配范围：0 同目录 / 1 父目录 / 2 仅同名。</summary>
+        public uint Scope { get; set; }
+
+        /// <summary>磁盘访问限制：0 关 / 1 黑名单 / 2 白名单。</summary>
+        public uint DiskMode { get; set; }
+
+        /// <summary>磁盘访问限制的条目（DOS 路径 + 每项权限，文件或文件夹）。</summary>
+        public List<IsolationDiskEntry> DiskEntries { get; set; } = new();
+
+        /// <summary>旧版配置里只有路径的条目：仅用于迁移，<see cref="AppSettings"/> 加载后会转换成 <see cref="DiskEntries"/>。</summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<string>? DiskPaths { get; set; }
+
+        /// <summary>禁止遍历窗口：0 正常 / 1 拒绝访问 / 2 空 / 3 自定义。</summary>
+        public uint WindowPolicy { get; set; }
+
+        /// <summary>禁止遍历窗口的自定义状态码（NTSTATUS，负数）。</summary>
+        public int WindowStatus { get; set; }
+
+        /// <summary>禁止遍历进程：0 正常 / 1 拒绝访问 / 2 空 / 3 自定义。</summary>
+        public uint ProcessPolicy { get; set; }
+
+        /// <summary>禁止遍历进程的自定义状态码（NTSTATUS，负数）。</summary>
+        public int ProcessStatus { get; set; }
+    }
+
+    /// <summary>
+    /// 磁盘限制的一个条目：路径 + 该路径被隔离程序禁止的操作（驱动 WPT_ISOLATION_PERM_*）。
+    /// </summary>
+    public sealed class IsolationDiskEntry
+    {
+        /// <summary>默认权限：禁止读、写、重命名、移动（0x1B）。</summary>
+        public const uint DefaultPermissions = IsolationPermissions.Read | IsolationPermissions.Write
+            | IsolationPermissions.Rename | IsolationPermissions.Move;
+
+        /// <summary>DOS 路径（文件或文件夹）。</summary>
+        public string Path { get; set; } = "";
+
+        /// <summary>禁止的权限位组合，默认 0x1B。</summary>
+        public uint Permissions { get; set; } = DefaultPermissions;
+
+        /// <summary>仅用于界面：目录才显示「禁止遍历」。</summary>
+        public bool IsDirectory { get; set; }
+    }
+
+    /// <summary>磁盘条目的权限位（与驱动 WPT_ISOLATION_PERM_* 保持一致）。</summary>
+    public static class IsolationPermissions
+    {
+        public const uint Read = 0x01, Write = 0x02, Rename = 0x08, Move = 0x10,
+            Traverse = 0x20, HideFromListing = 0x40;
+
+        /// <summary>全部权限位。</summary>
+        public const uint All = Read | Write | Rename | Move | Traverse | HideFromListing;
     }
 }

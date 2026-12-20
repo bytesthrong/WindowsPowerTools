@@ -1,4 +1,4 @@
-﻿﻿﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -106,7 +106,8 @@ namespace WindowsPowerTools.Pages.Programmer
             ProcessTable.VisibleItemsChanged += (_, _) => _ = UpdateVisibleDetailsAsync();
 
             // Delete 结束选中的进程；Ctrl+Delete 改用内核驱动结束
-            ProcessTable.DeleteRequested += (_, e) => _ = DeleteSelectedAsync(e.UseDriver);
+            ProcessTable.DeleteRequested += (_, e) =>
+                _ = DeleteSelectedAsync(e.UseDriver && AppSettings.KernelEnabled);
 
             Unloaded += (_, _) =>
             {
@@ -145,6 +146,24 @@ namespace WindowsPowerTools.Pages.Programmer
 
             _searchTimer?.Stop();
             ProcessTable.ApplyLanguage();
+        }
+
+        /// <summary>按内核开关刷新进程视图：关闭时隐藏驱动保护内容入口和受保护锁标。</summary>
+        public void ApplyKernelVisibility()
+        {
+            bool kernel = AppSettings.KernelEnabled;
+            DriverProtectInfoButton.Visibility = kernel ? Visibility.Visible : Visibility.Collapsed;
+            if (kernel)
+            {
+                return;
+            }
+
+            CloseContextMenu();
+            if (_protectedPids.Count > 0)
+            {
+                _protectedPids = new HashSet<uint>();
+                ProcessTable.RebuildRows();
+            }
         }
 
         // ------------------------------------------------------------------
@@ -340,6 +359,13 @@ namespace WindowsPowerTools.Pages.Programmer
         /// <summary>从驱动重新读取受保护进程集合（后台查询）；返回集合是否发生变化。</summary>
         private async Task<bool> RefreshProtectedPidsAsync()
         {
+            if (!AppSettings.KernelEnabled)
+            {
+                bool hadProtected = _protectedPids.Count > 0;
+                _protectedPids = new HashSet<uint>();
+                return hadProtected;
+            }
+
             HashSet<uint> previous = _protectedPids;
 
             (DriverCallState state, List<uint> pids) = await Task.Run(() =>
@@ -761,24 +787,28 @@ namespace WindowsPowerTools.Pages.Programmer
             }
 
             var flyout = new MenuFlyout();
+            bool kernel = AppSettings.KernelEnabled;
 
             flyout.Items.Add(CreateMenuItem("ProcessMenuKill", "\uE74D",
                 () => _ = ConfirmKillAsync(process)));
-            flyout.Items.Add(CreateMenuItem("ProcessMenuKillKernel", "\uE9F5",
-                () => _ = ConfirmKernelKillAsync(process, ProcessKillMethod.ZwTerminateProcess)));
-
-            var nativeKill = new MenuFlyoutSubItem
+            if (kernel)
             {
-                Text = Localization.T("ProcessMenuKillNative"),
-                Icon = new FontIcon { Glyph = "\uE950", FontSize = 14 },
-            };
-            nativeKill.Items.Add(CreateMenuItem("ZwTerminateProcess", null,
-                () => _ = ConfirmKernelKillAsync(process, ProcessKillMethod.ZwTerminateProcess)));
-            nativeKill.Items.Add(CreateMenuItem("PsTerminateProcess", null,
-                () => _ = ConfirmKernelKillAsync(process, ProcessKillMethod.PsTerminateProcess)));
-            nativeKill.Items.Add(CreateMenuItem("PspTerminateProcess", null,
-                () => _ = ConfirmKernelKillAsync(process, ProcessKillMethod.PspTerminateProcess)));
-            flyout.Items.Add(nativeKill);
+                flyout.Items.Add(CreateMenuItem("ProcessMenuKillKernel", "\uE9F5",
+                    () => _ = ConfirmKernelKillAsync(process, ProcessKillMethod.ZwTerminateProcess)));
+
+                var nativeKill = new MenuFlyoutSubItem
+                {
+                    Text = Localization.T("ProcessMenuKillNative"),
+                    Icon = new FontIcon { Glyph = "\uE950", FontSize = 14 },
+                };
+                nativeKill.Items.Add(CreateMenuItem("ZwTerminateProcess", null,
+                    () => _ = ConfirmKernelKillAsync(process, ProcessKillMethod.ZwTerminateProcess)));
+                nativeKill.Items.Add(CreateMenuItem("PsTerminateProcess", null,
+                    () => _ = ConfirmKernelKillAsync(process, ProcessKillMethod.PsTerminateProcess)));
+                nativeKill.Items.Add(CreateMenuItem("PspTerminateProcess", null,
+                    () => _ = ConfirmKernelKillAsync(process, ProcessKillMethod.PspTerminateProcess)));
+                flyout.Items.Add(nativeKill);
+            }
 
             var state = new MenuFlyoutSubItem
             {
@@ -787,10 +817,14 @@ namespace WindowsPowerTools.Pages.Programmer
             };
             state.Items.Add(CreateMenuItem("ProcessMenuSuspend", "\uE769", () => SetSuspended(process, true)));
             state.Items.Add(CreateMenuItem("ProcessMenuResume", "\uE768", () => SetSuspended(process, false)));
-            state.Items.Add(CreateMenuItem("ProcessMenuFreeze", "\uE9D9",
-                () => _ = SetFrozenKernelAsync(process, true)));
-            state.Items.Add(CreateMenuItem("ProcessMenuThaw", "\uE945",
-                () => _ = SetFrozenKernelAsync(process, false)));
+            if (kernel)
+            {
+                state.Items.Add(CreateMenuItem("ProcessMenuFreeze", "\uE9D9",
+                    () => _ = SetFrozenKernelAsync(process, true)));
+                state.Items.Add(CreateMenuItem("ProcessMenuThaw", "\uE945",
+                    () => _ = SetFrozenKernelAsync(process, false)));
+            }
+
             flyout.Items.Add(state);
 
             var critical = new MenuFlyoutSubItem
@@ -802,25 +836,28 @@ namespace WindowsPowerTools.Pages.Programmer
             critical.Items.Add(CreateMenuItem("ProcessMenuCriticalUnset", null, () => SetCritical(process, false)));
             flyout.Items.Add(critical);
 
-            var protect = new MenuFlyoutSubItem
+            if (kernel)
             {
-                Text = Localization.T("ProcessMenuProtect"),
-                Icon = new FontIcon { Glyph = "\uEA18", FontSize = 14 },
-            };
-            protect.Items.Add(CreateMenuItem("ProcessMenuProtectSet", null,
-                () => _ = SetProtectedKernelAsync(process, true)));
-            protect.Items.Add(CreateMenuItem("ProcessMenuProtectUnset", null,
-                () => _ = SetProtectedKernelAsync(process, false)));
-            flyout.Items.Add(protect);
+                var protect = new MenuFlyoutSubItem
+                {
+                    Text = Localization.T("ProcessMenuProtect"),
+                    Icon = new FontIcon { Glyph = "\uEA18", FontSize = 14 },
+                };
+                protect.Items.Add(CreateMenuItem("ProcessMenuProtectSet", null,
+                    () => _ = SetProtectedKernelAsync(process, true)));
+                protect.Items.Add(CreateMenuItem("ProcessMenuProtectUnset", null,
+                    () => _ = SetProtectedKernelAsync(process, false)));
+                flyout.Items.Add(protect);
 
-            flyout.Items.Add(CreateMenuItem("ProcessMenuHandles", "\uE8B7",
-                () => _ = ShowHandlesAsync(process)));
-            flyout.Items.Add(CreateMenuItem("ProcessMenuThreads", "\uE8EF",
-                () => ShowProcessThreadsRequested?.Invoke(process.ProcessId)));
-            flyout.Items.Add(CreateMenuItem("ProcessMenuMemory", "\uE964",
-                () => ShowProcessMemoryRequested?.Invoke(process.ProcessId)));
-            flyout.Items.Add(CreateMenuItem("ProcessMenuSearch", "\uE721",
-                () => ShowProcessSearchRequested?.Invoke(process.ProcessId)));
+                flyout.Items.Add(CreateMenuItem("ProcessMenuHandles", "\uE8B7",
+                    () => _ = ShowHandlesAsync(process)));
+                flyout.Items.Add(CreateMenuItem("ProcessMenuThreads", "\uE8EF",
+                    () => ShowProcessThreadsRequested?.Invoke(process.ProcessId)));
+                flyout.Items.Add(CreateMenuItem("ProcessMenuMemory", "\uE964",
+                    () => ShowProcessMemoryRequested?.Invoke(process.ProcessId)));
+                flyout.Items.Add(CreateMenuItem("ProcessMenuSearch", "\uE721",
+                    () => ShowProcessSearchRequested?.Invoke(process.ProcessId)));
+            }
 
             flyout.Items.Add(new MenuFlyoutSeparator());
             flyout.Items.Add(CreateMenuItem("ProcessMenuOpenLocation", "\uE838",
@@ -854,11 +891,15 @@ namespace WindowsPowerTools.Pages.Programmer
         private void ShowMultiContextMenu(List<ProcessInfo> targets, Windows.Foundation.Point position)
         {
             var flyout = new MenuFlyout();
+            bool kernel = AppSettings.KernelEnabled;
 
             flyout.Items.Add(CreateMenuItem("ProcessMenuKill", "\uE74D",
                 () => _ = KillManyAsync(targets, useDriver: false)));
-            flyout.Items.Add(CreateMenuItem("ProcessMenuKillKernel", "\uE9F5",
-                () => _ = KillManyAsync(targets, useDriver: true)));
+            if (kernel)
+            {
+                flyout.Items.Add(CreateMenuItem("ProcessMenuKillKernel", "\uE9F5",
+                    () => _ = KillManyAsync(targets, useDriver: true)));
+            }
 
             var state = new MenuFlyoutSubItem
             {
@@ -869,10 +910,14 @@ namespace WindowsPowerTools.Pages.Programmer
                 () => _ = SetSuspendedManyAsync(targets, true)));
             state.Items.Add(CreateMenuItem("ProcessMenuResume", "\uE768",
                 () => _ = SetSuspendedManyAsync(targets, false)));
-            state.Items.Add(CreateMenuItem("ProcessMenuFreeze", "\uE9D9",
-                () => _ = SetFrozenManyAsync(targets, true)));
-            state.Items.Add(CreateMenuItem("ProcessMenuThaw", "\uE945",
-                () => _ = SetFrozenManyAsync(targets, false)));
+            if (kernel)
+            {
+                state.Items.Add(CreateMenuItem("ProcessMenuFreeze", "\uE9D9",
+                    () => _ = SetFrozenManyAsync(targets, true)));
+                state.Items.Add(CreateMenuItem("ProcessMenuThaw", "\uE945",
+                    () => _ = SetFrozenManyAsync(targets, false)));
+            }
+
             flyout.Items.Add(state);
 
             var critical = new MenuFlyoutSubItem
@@ -886,16 +931,19 @@ namespace WindowsPowerTools.Pages.Programmer
                 () => _ = SetCriticalManyAsync(targets, false)));
             flyout.Items.Add(critical);
 
-            var protect = new MenuFlyoutSubItem
+            if (kernel)
             {
-                Text = Localization.T("ProcessMenuProtect"),
-                Icon = new FontIcon { Glyph = "\uEA18", FontSize = 14 },
-            };
-            protect.Items.Add(CreateMenuItem("ProcessMenuProtectSet", null,
-                () => _ = SetProtectedManyAsync(targets, true)));
-            protect.Items.Add(CreateMenuItem("ProcessMenuProtectUnset", null,
-                () => _ = SetProtectedManyAsync(targets, false)));
-            flyout.Items.Add(protect);
+                var protect = new MenuFlyoutSubItem
+                {
+                    Text = Localization.T("ProcessMenuProtect"),
+                    Icon = new FontIcon { Glyph = "\uEA18", FontSize = 14 },
+                };
+                protect.Items.Add(CreateMenuItem("ProcessMenuProtectSet", null,
+                    () => _ = SetProtectedManyAsync(targets, true)));
+                protect.Items.Add(CreateMenuItem("ProcessMenuProtectUnset", null,
+                    () => _ = SetProtectedManyAsync(targets, false)));
+                flyout.Items.Add(protect);
+            }
 
             flyout.Closed += (_, _) =>
             {
@@ -949,6 +997,11 @@ namespace WindowsPowerTools.Pages.Programmer
         /// <summary>Delete / Ctrl+Delete：结束选中的进程（Ctrl 使用内核驱动）。</summary>
         private async Task DeleteSelectedAsync(bool useDriver)
         {
+            if (useDriver && !AppSettings.KernelEnabled)
+            {
+                useDriver = false;
+            }
+
             List<ProcessInfo> targets = ProcessTable.SelectedItems.OfType<ProcessInfo>().ToList();
             if (targets.Count == 0)
             {
@@ -1225,7 +1278,8 @@ namespace WindowsPowerTools.Pages.Programmer
         /// <summary>查询选中进程里真正被驱动保护的那些进程。</summary>
         private static List<ProcessInfo> GetProtectedProcesses(List<ProcessInfo> targets)
         {
-            if (DriverClient.QueryProtectedProcesses(out List<uint> protectedIds, out _) !=
+            if (!AppSettings.KernelEnabled
+                || DriverClient.QueryProtectedProcesses(out List<uint> protectedIds, out _) !=
                 DriverCallState.Success)
             {
                 return new List<ProcessInfo>();
@@ -1620,6 +1674,11 @@ namespace WindowsPowerTools.Pages.Programmer
         /// </summary>
         internal static async Task<bool> EnsureKernelReadyAsync(XamlRoot? xamlRoot)
         {
+            if (!AppSettings.KernelEnabled)
+            {
+                return false;
+            }
+
             if (!DriverClient.IsWindows10OrLater)
             {
                 await ShowKernelMessageAsync(xamlRoot, Localization.T("KernelRequiresWindows10"));

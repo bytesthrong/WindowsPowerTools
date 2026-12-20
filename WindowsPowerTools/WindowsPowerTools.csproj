@@ -6,7 +6,7 @@
     <RootNamespace>WindowsPowerTools</RootNamespace>
     <!-- 版本与版权：会写入 exe 文件属性，需与安装包（.iss）中的版本保持一致 -->
     <!-- 版本号格式 x.x.xxx：build.ps1 每次构建把第三段自增，reversion.ps1 可手动指定 -->
-    <Version>3.1.131</Version>
+    <Version>3.1.188</Version>
     <Company>BytesThrong</Company>
     <Product>Windows Power Tools</Product>
     <AssemblyTitle>Windows Power Tools</AssemblyTitle>

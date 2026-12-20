@@ -84,6 +84,12 @@ MmCopyVirtualMemory(
 // 文件保护「内核霸占」：驱动以受限共享模式常驻持有句柄 / 释放
 #define IOCTL_WPT_FILE_OCCUPY       CTL_CODE(FILE_DEVICE_UNKNOWN, 0x828, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_WPT_FILE_RELEASE      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x829, METHOD_BUFFERED, FILE_ANY_ACCESS)
+// 软件隔离：清空规则 / 下发规则 / 查询规则条数 / 查询内核挂钩状态（实现见文件末尾「软件隔离」段）
+#define IOCTL_WPT_ISO_CLEAR         CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82A, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_WPT_ISO_ADD           CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82B, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_WPT_ISO_QUERY         CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82C, METHOD_BUFFERED, FILE_ANY_ACCESS)
+// 两个内核挂钩（进程枚举 / 窗口枚举）的安装结果，供 R3 写日志
+#define IOCTL_WPT_ISO_STATUS        CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82D, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 // 驱动版本：高 16 位主版本，低 16 位次版本（2.0）
 #define WPT_DRIVER_VERSION          0x00020000UL
@@ -3061,6 +3067,9 @@ static VOID WptOccupyClearInternal(VOID)
 // 勒索病毒防护清理（实现见「勒索病毒防护」段）
 static VOID WptRwCleanup(VOID);
 
+// 软件隔离清理：清空规则并卸载两个挂钩（实现见「软件隔离」段）
+static VOID WptIsoCleanup(VOID);
+
 // 统一清理：注销微过滤器、删除设备、清空进程保护列表与文件保护路径。
 // 无论卸载来自 FilterUnloadCallback（微过滤器已注册）还是 WptDriverUnload
 // （微过滤器注册失败）都走这里，且只真正执行一次。
@@ -3100,6 +3109,9 @@ static VOID WptCleanupAll(VOID)
 
     // 2.2) 释放勒索病毒防护的诱饵列表与事件统计
     WptRwCleanup();
+
+    // 2.3) 软件隔离：清空规则并卸载 NtQuerySystemInformation / NtUserBuildHwndList 挂钩
+    WptIsoCleanup();
 
     // 3) 删除符号链接与设备
     RtlInitUnicodeString(&symbolicLink, WPT_SYMBOLIC_LINK);
@@ -3145,6 +3157,25 @@ static VOID WptCleanupAll(VOID)
 static VOID WptRwObserve(_In_ PFLT_CALLBACK_DATA Data);
 static VOID WptRwObserveCreate(_In_ PFLT_CALLBACK_DATA Data);
 
+// 软件隔离的磁盘访问限制（实现见文件末尾「软件隔离」段）：返回 TRUE 表示拒绝本次打开
+static BOOLEAN WptIsoDiskDenied(_In_ PFLT_CALLBACK_DATA Data);
+
+// 软件隔离的重命名 / 移动限制（实现见文件末尾「软件隔离」段）：返回 TRUE 表示拒绝
+static BOOLEAN WptIsoRenameDenied(_In_ PFLT_CALLBACK_DATA Data);
+
+// 软件隔离的目录遍历限制（实现见文件末尾「软件隔离」段）：
+//   pre 拒绝带「禁止遍历」的目录查询；post 从结果里剔除「不被遍历到」的子项
+static FLT_PREOP_CALLBACK_STATUS WptIsoPreDirectoryControl(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Flt_CompletionContext_Outptr_ PVOID *CompletionContext);
+
+static FLT_POSTOP_CALLBACK_STATUS WptIsoPostDirectoryControl(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_opt_ PVOID CompletionContext,
+    _In_ FLT_POST_OPERATION_FLAGS Flags);
+
 static FLT_PREOP_CALLBACK_STATUS WptFileDeny(_Inout_ PFLT_CALLBACK_DATA Data)
 {
     Data->IoStatus.Status = STATUS_ACCESS_DENIED;
@@ -3184,6 +3215,14 @@ static FLT_PREOP_CALLBACK_STATUS WptFilePreCreate(
         {
             WptRwObserveCreate(Data);
         }
+    }
+
+    // 软件隔离：调用者命中隔离规则时按命中条目的权限位（禁止读 / 禁止写）拒绝本次打开；
+    // 白名单模式下目标不在任何条目内同样拒绝。
+    // 取不到调用者进程路径或目标路径时一律放行（失败开放），且不影响下面的原有保护判定。
+    if (WptIsoDiskDenied(Data))
+    {
+        return WptFileDeny(Data);
     }
 
     if (!WptFileGetPermissions(Data, &permissions))
@@ -3268,6 +3307,13 @@ static FLT_PREOP_CALLBACK_STATUS WptFilePreSetInformation(
         WptRwObserveCreate(Data);
     }
 
+    // 软件隔离：重命名 / 移动按条目权限位（0x08 / 0x10）判定。
+    // 取不到源路径或目标路径时一律放行，不影响下面的原有保护判定。
+    if (WptIsoRenameDenied(Data))
+    {
+        return WptFileDeny(Data);
+    }
+
     switch (Data->Iopb->Parameters.SetFileInformation.FileInformationClass)
     {
     case FileDispositionInformation:
@@ -3350,6 +3396,7 @@ static const FLT_OPERATION_REGISTRATION g_FileCallbacks[] =
     { IRP_MJ_SET_INFORMATION, 0, WptFilePreSetInformation, NULL },
     { IRP_MJ_SET_SECURITY, 0, WptFilePreSetSecurity, NULL },
     { IRP_MJ_ACQUIRE_FOR_MOD_WRITE, 0, WptFilePreAcquireForModWrite, NULL },
+    { IRP_MJ_DIRECTORY_CONTROL, 0, WptIsoPreDirectoryControl, WptIsoPostDirectoryControl },
     { IRP_MJ_OPERATION_END, 0, NULL, NULL }
 };
 
@@ -5575,6 +5622,2944 @@ static NTSTATUS WptPrepareThreadTerminate(
 }
 
 // ------------------------------------------------------------------
+// 软件隔离（规则表 / 磁盘访问限制 / 进程与窗口遍历拦截）
+// ------------------------------------------------------------------
+// 设计原则：
+//   1. 规则只由 R3 通过 IOCTL 下发，头部字段与路径逐项校验，任意一步解析不到就整体失败（不猜测）；
+//   2. 规则表用自旋锁保护（微过滤器回调与挂钩函数可能运行在 APC_LEVEL / DISPATCH_LEVEL），
+//      规则带引用计数：查找方持有引用期间，即使规则被清空也不会被提前释放；
+//   3. 磁盘限制复用文件保护已有的微过滤器回调，只追加判定，不改变原有保护逻辑：
+//      打开（读 / 写）在 pre-create 里、重命名 / 移动在 pre-set-information 里、
+//      目录遍历在 pre / post-directory-control 里；每个条目按自己的权限位生效；
+//   4. 进程 / 窗口遍历拦截用 x64 内联挂钩，只在存在对应策略的规则时安装，
+//      安装失败只写 DbgPrint 并保留原函数（功能降级，绝不蓝屏）。
+
+#define WPT_ISO_MAX_RULES           32UL
+#define WPT_ISO_MAX_PATHS           64UL
+#define WPT_ISO_MAX_CHARS           1024UL
+#define WPT_ISO_PATH_CHARS          WPT_ISO_MAX_CHARS
+#define WPT_ISO_POOL_TAG            'oSIW'
+#define WPT_ISO_HOOK_TAG            'hSIW'
+
+// 内联挂钩补丁：mov rax, imm64 + jmp rax 共 12 字节；读取 16 字节用于判断指令边界
+#define WPT_ISO_PATCH_SIZE          16UL
+#define WPT_ISO_JUMP_SIZE           12UL
+#define WPT_ISO_INDIRECT_JUMP_SIZE  14UL
+#define WPT_ISO_TRAMPOLINE_SIZE     64UL
+
+// 匹配范围（WPT_ISO_ADD_REQUEST.Scope）
+#define WPT_ISO_SCOPE_DIRECTORY     0   // 同目录所有进程
+#define WPT_ISO_SCOPE_TREE          1   // 该目录及其子目录（递归）所有进程
+#define WPT_ISO_SCOPE_NAME          2   // 仅同名进程
+
+// 磁盘模式（WPT_ISO_ADD_REQUEST.DiskMode）
+#define WPT_ISO_DISK_OFF            0
+#define WPT_ISO_DISK_BLACKLIST      1
+#define WPT_ISO_DISK_WHITELIST      2
+
+// 磁盘条目权限位（与 R3 的 IsolationDiskEntry.Permissions 一致，每个条目各自一份）
+#define WPT_ISO_PERM_DENY_READ      0x01UL      // 禁止读
+#define WPT_ISO_PERM_DENY_WRITE     0x02UL      // 禁止写
+#define WPT_ISO_PERM_DENY_DELETE    0x04UL      // 保留：文件保护里的删除位，隔离不使用
+#define WPT_ISO_PERM_DENY_RENAME    0x08UL      // 禁止重命名（同目录改名也拒绝）
+#define WPT_ISO_PERM_DENY_MOVE      0x10UL      // 禁止移动（仅新旧父目录不同时拒绝）
+#define WPT_ISO_PERM_DENY_TRAVERSE  0x20UL      // 禁止遍历（目录）
+#define WPT_ISO_PERM_HIDE           0x40UL      // 不被遍历到（从上级目录枚举结果里剔除）
+#define WPT_ISO_PERM_ALL            (WPT_ISO_PERM_DENY_READ | WPT_ISO_PERM_DENY_WRITE | \
+                                     WPT_ISO_PERM_DENY_RENAME | WPT_ISO_PERM_DENY_MOVE | \
+                                     WPT_ISO_PERM_DENY_TRAVERSE | WPT_ISO_PERM_HIDE)
+
+// 执行点策略（WindowPolicy / ProcessPolicy）
+#define WPT_ISO_POLICY_NORMAL       0   // 透传
+#define WPT_ISO_POLICY_DENY         1   // 拒绝访问
+#define WPT_ISO_POLICY_EMPTY        2   // 返回空结果
+#define WPT_ISO_POLICY_STATUS       3   // 自定义 NTSTATUS
+
+// 查找规则时关心的策略类别
+#define WPT_ISO_USE_DISK            0x0001UL
+#define WPT_ISO_USE_PROCESS         0x0002UL
+#define WPT_ISO_USE_WINDOW          0x0004UL
+
+// 一个路径字段的字节数（含结尾 NUL）
+#define WPT_ISO_PATH_BYTES(Chars)   (((ULONG)(Chars) + 1UL) * sizeof(WCHAR))
+
+// 未在 WDK 头文件声明的进程查询入口（与系统原型一致）
+NTSYSAPI NTSTATUS NTAPI ZwQueryInformationProcess(
+    _In_ HANDLE ProcessHandle,
+    _In_ ULONG ProcessInformationClass,
+    _Out_writes_bytes_opt_(ProcessInformationLength) PVOID ProcessInformation,
+    _In_ ULONG ProcessInformationLength,
+    _Out_opt_ PULONG ReturnLength);
+
+// ProcessImageFileName：与系统 ABI 一致（不受本机头文件是否定义枚举影响）
+#define WPT_ISO_PROCESS_IMAGE_FILE_NAME 27UL
+
+// 规则请求头：之后依次是 ImagePath 与 PathCount 组
+// { ULONG Chars; ULONG Permissions; WCHAR Path[Chars] + NUL }
+typedef struct _WPT_ISO_ADD_REQUEST
+{
+    ULONG ImageChars;       // 进程映像路径字符数（不含结尾 NUL）
+    ULONG Scope;            // 0 同目录 / 1 目录递归 / 2 仅同名
+    ULONG DiskMode;         // 0 不限制 / 1 黑名单 / 2 白名单
+    ULONG WindowPolicy;     // 窗口遍历策略
+    ULONG WindowStatus;     // WindowPolicy == 3 时的 NTSTATUS
+    ULONG ProcessPolicy;    // 进程遍历策略
+    ULONG ProcessStatus;    // ProcessPolicy == 3 时的 NTSTATUS
+    ULONG PathCount;        // 磁盘规则条目数，<= 64
+} WPT_ISO_ADD_REQUEST, *PWPT_ISO_ADD_REQUEST;
+
+C_ASSERT(sizeof(WPT_ISO_ADD_REQUEST) == 32);
+
+// 一条隔离规则：路径全部按小写保存，比较时只需把候选路径逐字符转小写
+typedef struct _WPT_ISO_RULE
+{
+    LIST_ENTRY Link;
+    ULONG Scope;
+    ULONG DiskMode;
+    ULONG WindowPolicy;
+    ULONG WindowStatus;
+    ULONG ProcessPolicy;
+    ULONG ProcessStatus;
+    ULONG PathCount;
+    ULONG ImageChars;
+    PWCHAR ImagePath;                       // 小写 NT 映像路径
+    PWCHAR Paths[WPT_ISO_MAX_PATHS];        // 小写磁盘条目（NULL 表示未使用）
+    ULONG PathChars[WPT_ISO_MAX_PATHS];     // 对应条目的字符数
+    ULONG PathPermissions[WPT_ISO_MAX_PATHS];   // 对应条目的权限位（见 WPT_ISO_PERM_*）
+    volatile LONG RefCount;                 // 引用计数：链表 1 份 + 每个查找方 1 份
+    BOOLEAN Retired;                        // 已从链表摘除，引用归零后释放
+} WPT_ISO_RULE, *PWPT_ISO_RULE;
+
+// 一个内联挂钩的状态
+typedef struct _WPT_ISO_HOOK
+{
+    PVOID Target;           // 被挂钩的函数地址
+    PVOID Trampoline;       // 可执行 trampoline（调用原函数用）
+    PVOID CodeMemory;       // trampoline 所在的可执行内存（池内存 + MDL 改页属性）
+    ULONG PatchLength;      // 补丁覆盖的原函数字节数（按指令边界，>= 12）
+    UCHAR Original[WPT_ISO_PATCH_SIZE];
+    BOOLEAN Installed;
+} WPT_ISO_HOOK, *PWPT_ISO_HOOK;
+
+// 原始函数原型：参数按指针宽度传递，避免依赖版本相关的具体类型
+typedef NTSTATUS (NTAPI *WPT_ISO_QUERY_SYSTEM_INFORMATION)(
+    _In_ ULONG SystemInformationClass,
+    _Inout_opt_ PVOID SystemInformation,
+    _In_ ULONG SystemInformationLength,
+    _Out_opt_ PULONG ReturnLength);
+
+// NtUserBuildHwndList 的 8 个参数固定用寄存器 / 栈按序传递，这里一律按指针宽度声明
+typedef NTSTATUS (NTAPI *WPT_ISO_BUILD_HWND_LIST)(
+    _In_ ULONG_PTR Argument0,
+    _In_ ULONG_PTR Argument1,
+    _In_ ULONG_PTR Argument2,
+    _In_ ULONG_PTR Argument3,
+    _In_ ULONG_PTR Argument4,
+    _In_ ULONG_PTR Argument5,
+    _In_ ULONG_PTR Argument6,
+    _In_ ULONG_PTR Argument7);
+
+static KSPIN_LOCK g_IsoLock;
+static LIST_ENTRY g_IsoRuleList;
+static ULONG g_IsoRuleCount;
+static volatile LONG g_IsoDiskRules;        // DiskMode != 0 的规则数
+static volatile LONG g_IsoProcessRules;     // ProcessPolicy != 0 的规则数
+static volatile LONG g_IsoWindowRules;      // WindowPolicy != 0 的规则数
+static BOOLEAN g_IsoInitialized;
+
+static KSPIN_LOCK g_IsoHookLock;            // 只保护两个挂钩的状态标志
+static WPT_ISO_HOOK g_IsoProcessHook;       // ntoskrnl!NtQuerySystemInformation
+static WPT_ISO_HOOK g_IsoWindowHook;        // win32kbase!NtUserBuildHwndList
+
+// 两个挂钩的安装结果（供 IOCTL_WPT_ISO_STATUS 上报，R3 据此写日志）
+#define WPT_ISO_HOOK_IDLE          0   // 没有对应规则，无需安装
+#define WPT_ISO_HOOK_INSTALLED     1   // 已安装
+#define WPT_ISO_HOOK_FAIL_READ     2   // 读取 prologue 失败
+#define WPT_ISO_HOOK_FAIL_MOVE     3   // prologue 无法安全搬移
+#define WPT_ISO_HOOK_FAIL_ALLOC    4   // 分配 trampoline 可执行内存失败
+#define WPT_ISO_HOOK_FAIL_WRITE    5   // 写入补丁失败
+#define WPT_ISO_HOOK_FAIL_TARGET   6   // 找不到 / 解析不到目标函数
+#define WPT_ISO_HOOK_FAIL_STATE    7   // 参数无效或 IRQL 过高
+static volatile LONG g_IsoProcessHookState;
+static volatile LONG g_IsoWindowHookState;
+// 最近一次写入内核代码（打补丁 / 还原）的结果，随 IOCTL_WPT_ISO_STATUS 上报便于定位
+static volatile LONG g_IsoLastWriteStatus;
+
+static VOID WptIsoUpdateHooks(VOID);
+
+// ------------------------------------------------------------------
+// 路径比较（全部大小写无关：规则已按小写保存）
+// ------------------------------------------------------------------
+
+static WCHAR WptIsoLowerChar(_In_ WCHAR Ch)
+{
+    if (Ch >= L'A' && Ch <= L'Z')
+    {
+        return (WCHAR)(Ch + (L'a' - L'A'));
+    }
+
+    return Ch;
+}
+
+static BOOLEAN WptIsoEqualsLower(
+    _In_reads_(LeftChars) const WCHAR* Left,
+    _In_ ULONG LeftChars,
+    _In_reads_(RightChars) const WCHAR* Right,
+    _In_ ULONG RightChars)
+{
+    ULONG index;
+
+    if (Left == NULL || Right == NULL || LeftChars != RightChars)
+    {
+        return FALSE;
+    }
+
+    for (index = 0; index < LeftChars; index++)
+    {
+        if (WptIsoLowerChar(Left[index]) != Right[index])
+        {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+// 目标路径是否等于条目，或位于条目之下（条目已去掉结尾反斜杠，按目录处理）
+static BOOLEAN WptIsoPathCoveredBy(
+    _In_reads_(TextChars) const WCHAR* Text,
+    _In_ ULONG TextChars,
+    _In_reads_(EntryChars) const WCHAR* Entry,
+    _In_ ULONG EntryChars)
+{
+    ULONG index;
+
+    if (Text == NULL || Entry == NULL || EntryChars == 0 || TextChars < EntryChars)
+    {
+        return FALSE;
+    }
+
+    for (index = 0; index < EntryChars; index++)
+    {
+        if (WptIsoLowerChar(Text[index]) != Entry[index])
+        {
+            return FALSE;
+        }
+    }
+
+    if (TextChars == EntryChars)
+    {
+        return TRUE;
+    }
+
+    return Text[index] == L'\\';
+}
+
+// 目录部分字符数（最后一个反斜杠之前，不含反斜杠）；没有反斜杠返回 0
+static ULONG WptIsoDirectoryChars(_In_reads_(Chars) const WCHAR* Path, _In_ ULONG Chars)
+{
+    ULONG length = Chars;
+
+    while (length > 0 && Path[length - 1] != L'\\')
+    {
+        length--;
+    }
+
+    if (length > 0)
+    {
+        length--;
+    }
+
+    return length;
+}
+
+// 文件名起始位置（最后一个反斜杠之后）
+static const WCHAR* WptIsoFileName(
+    _In_reads_(Chars) const WCHAR* Path,
+    _In_ ULONG Chars,
+    _Out_ PULONG NameChars)
+{
+    ULONG index = Chars;
+
+    while (index > 0 && Path[index - 1] != L'\\')
+    {
+        index--;
+    }
+
+    *NameChars = Chars - index;
+    return Path + index;
+}
+
+// ------------------------------------------------------------------
+// 进程映像路径获取
+// ------------------------------------------------------------------
+
+static PWCHAR WptIsoAllocPath(VOID)
+{
+    return (PWCHAR)ExAllocatePoolUninitialized(
+        NonPagedPoolNx, WPT_ISO_PATH_BYTES(WPT_ISO_PATH_CHARS), WPT_ISO_POOL_TAG);
+}
+
+// 取进程完整映像路径（NT 路径，原始大小写）。
+// 只在 PASSIVE_LEVEL 成功：两种取法都要访问可分页数据，其余 IRQL 由调用方按「不匹配」处理。
+static NTSTATUS WptIsoGetProcessPath(
+    _In_ PEPROCESS Process,
+    _Out_writes_(MaxChars) PWCHAR Buffer,
+    _In_ ULONG MaxChars,
+    _Out_ PULONG Chars)
+{
+    NTSTATUS status;
+    UNICODE_STRING* imageName = NULL;
+
+    *Chars = 0;
+
+    if (Process == NULL || Buffer == NULL || MaxChars == 0)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    // 1) SeLocateProcessImageName：最直接，返回池内存，用完必须释放
+    status = SeLocateProcessImageName(Process, &imageName);
+    if (NT_SUCCESS(status) && imageName != NULL)
+    {
+        if (imageName->Buffer != NULL
+            && imageName->Length > 0
+            && imageName->Length / sizeof(WCHAR) < MaxChars)
+        {
+            ULONG chars = imageName->Length / sizeof(WCHAR);
+
+            RtlCopyMemory(Buffer, imageName->Buffer, imageName->Length);
+            Buffer[chars] = UNICODE_NULL;
+            *Chars = chars;
+            ExFreePool(imageName);
+            return STATUS_SUCCESS;
+        }
+
+        // 拿到的名字不可用（空或超长）：释放后继续用 ZwQueryInformationProcess 再试一次
+        ExFreePool(imageName);
+    }
+
+    // 2) 退回 ZwQueryInformationProcess(ProcessImageFileName)：内核句柄、只取查询权限
+    {
+        HANDLE processHandle = NULL;
+        PUCHAR raw;
+        PUNICODE_STRING name;
+        ULONG needed = 0;
+
+        status = ObOpenObjectByPointer(
+            Process,
+            OBJ_KERNEL_HANDLE,
+            NULL,
+            WPT_PROCESS_QUERY_LIMITED_INFORMATION,
+            *PsProcessType,
+            KernelMode,
+            &processHandle);
+        if (!NT_SUCCESS(status))
+        {
+            return status;
+        }
+
+        raw = (PUCHAR)ExAllocatePoolUninitialized(
+            NonPagedPoolNx, WPT_ISO_PATH_BYTES(WPT_ISO_PATH_CHARS), WPT_ISO_POOL_TAG);
+        if (raw == NULL)
+        {
+            ZwClose(processHandle);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        status = ZwQueryInformationProcess(
+            processHandle,
+            WPT_ISO_PROCESS_IMAGE_FILE_NAME,
+            raw,
+            WPT_ISO_PATH_BYTES(WPT_ISO_PATH_CHARS),
+            &needed);
+
+        if (NT_SUCCESS(status))
+        {
+            name = (PUNICODE_STRING)raw;
+            if (name->Buffer != NULL
+                && name->Length > 0
+                && name->Length <= WPT_ISO_PATH_CHARS * sizeof(WCHAR))
+            {
+                ULONG chars = name->Length / sizeof(WCHAR);
+
+                if (chars < MaxChars)
+                {
+                    RtlCopyMemory(Buffer, name->Buffer, name->Length);
+                    Buffer[chars] = UNICODE_NULL;
+                    *Chars = chars;
+                }
+                else
+                {
+                    status = STATUS_BUFFER_TOO_SMALL;
+                }
+            }
+            else
+            {
+                status = STATUS_UNSUCCESSFUL;
+            }
+        }
+
+        ExFreePoolWithTag(raw, WPT_ISO_POOL_TAG);
+        ZwClose(processHandle);
+        return status;
+    }
+}
+
+// ------------------------------------------------------------------
+// 规则匹配
+// ------------------------------------------------------------------
+
+// 判断一条规则是否命中给定进程映像路径（规则路径为小写 NT 路径）
+static BOOLEAN WptIsoMatchProcessPath(
+    _In_reads_(PathChars) const WCHAR* Path,
+    _In_ ULONG PathChars,
+    _In_ PWPT_ISO_RULE Rule)
+{
+    ULONG pathDirectoryChars;
+    ULONG ruleDirectoryChars;
+    ULONG pathNameChars;
+    ULONG ruleNameChars;
+    const WCHAR* pathName;
+    const WCHAR* ruleName;
+
+    if (Path == NULL || Rule == NULL || PathChars == 0 || Rule->ImageChars == 0)
+    {
+        return FALSE;
+    }
+
+    switch (Rule->Scope)
+    {
+    case WPT_ISO_SCOPE_NAME:
+        // 只比文件名（最后一个反斜杠之后），忽略大小写
+        pathName = WptIsoFileName(Path, PathChars, &pathNameChars);
+        ruleName = WptIsoFileName(Rule->ImagePath, Rule->ImageChars, &ruleNameChars);
+        return WptIsoEqualsLower(pathName, pathNameChars, ruleName, ruleNameChars);
+
+    case WPT_ISO_SCOPE_DIRECTORY:
+        // 目录部分完全相等
+        pathDirectoryChars = WptIsoDirectoryChars(Path, PathChars);
+        ruleDirectoryChars = WptIsoDirectoryChars(Rule->ImagePath, Rule->ImageChars);
+        return WptIsoEqualsLower(Path, pathDirectoryChars, Rule->ImagePath, ruleDirectoryChars);
+
+    case WPT_ISO_SCOPE_TREE:
+        // 候选目录以「规则映像所在目录」为前缀（含该目录本身与所有子目录）
+        pathDirectoryChars = WptIsoDirectoryChars(Path, PathChars);
+        ruleDirectoryChars = WptIsoDirectoryChars(Rule->ImagePath, Rule->ImageChars);
+        if (ruleDirectoryChars == 0)
+        {
+            // 规则映像在卷根目录：递归匹配等于全卷，风险过大，按不匹配处理
+            return FALSE;
+        }
+        return WptIsoPathCoveredBy(Path, pathDirectoryChars, Rule->ImagePath, ruleDirectoryChars);
+
+    default:
+        return FALSE;
+    }
+}
+
+// 判断进程是否命中一条规则：取不到完整映像路径按不匹配处理（失败开放）
+static BOOLEAN WptIsoMatchProcess(_In_ PEPROCESS Process, _In_ PWPT_ISO_RULE Rule)
+{
+    PWCHAR path;
+    ULONG chars = 0;
+    NTSTATUS status;
+    BOOLEAN matched = FALSE;
+
+    if (Process == NULL || Rule == NULL)
+    {
+        return FALSE;
+    }
+
+    path = WptIsoAllocPath();
+    if (path == NULL)
+    {
+        return FALSE;
+    }
+
+    status = WptIsoGetProcessPath(Process, path, WPT_ISO_PATH_CHARS + 1, &chars);
+    if (NT_SUCCESS(status))
+    {
+        matched = WptIsoMatchProcessPath(path, chars, Rule);
+    }
+
+    ExFreePoolWithTag(path, WPT_ISO_POOL_TAG);
+    return matched;
+}
+
+static BOOLEAN WptIsoRuleApplies(_In_ PWPT_ISO_RULE Rule, _In_ ULONG Use)
+{
+    switch (Use)
+    {
+    case WPT_ISO_USE_DISK:
+        return Rule->DiskMode != WPT_ISO_DISK_OFF;
+
+    case WPT_ISO_USE_PROCESS:
+        return Rule->ProcessPolicy != WPT_ISO_POLICY_NORMAL;
+
+    case WPT_ISO_USE_WINDOW:
+        return Rule->WindowPolicy != WPT_ISO_POLICY_NORMAL;
+
+    default:
+        return FALSE;
+    }
+}
+
+static LONG WptIsoRuleCountFor(_In_ ULONG Use)
+{
+    switch (Use)
+    {
+    case WPT_ISO_USE_DISK:
+        return InterlockedCompareExchange(&g_IsoDiskRules, 0, 0);
+
+    case WPT_ISO_USE_PROCESS:
+        return InterlockedCompareExchange(&g_IsoProcessRules, 0, 0);
+
+    case WPT_ISO_USE_WINDOW:
+        return InterlockedCompareExchange(&g_IsoWindowRules, 0, 0);
+
+    default:
+        return 0;
+    }
+}
+
+// ------------------------------------------------------------------
+// 规则表
+// ------------------------------------------------------------------
+
+static VOID WptIsoFreeRule(_In_ PWPT_ISO_RULE Rule)
+{
+    ULONG index;
+
+    if (Rule == NULL)
+    {
+        return;
+    }
+
+    if (Rule->ImagePath != NULL)
+    {
+        ExFreePoolWithTag(Rule->ImagePath, WPT_ISO_POOL_TAG);
+        Rule->ImagePath = NULL;
+    }
+
+    for (index = 0; index < WPT_ISO_MAX_PATHS; index++)
+    {
+        if (Rule->Paths[index] != NULL)
+        {
+            ExFreePoolWithTag(Rule->Paths[index], WPT_ISO_POOL_TAG);
+            Rule->Paths[index] = NULL;
+        }
+    }
+
+    ExFreePoolWithTag(Rule, WPT_ISO_POOL_TAG);
+}
+
+// 释放一份引用；被清空（Retired）且引用归零时由最后一个持有者回收内存
+static VOID WptIsoReleaseRule(_In_ PWPT_ISO_RULE Rule)
+{
+    if (Rule == NULL)
+    {
+        return;
+    }
+
+    if (InterlockedDecrement(&Rule->RefCount) == 0 && Rule->Retired)
+    {
+        WptIsoFreeRule(Rule);
+    }
+}
+
+// 找到命中指定进程、且该类策略非 0 的第一条规则。
+// 命中时返回持有引用的规则，调用方必须调用 WptIsoReleaseRule 释放。
+static PWPT_ISO_RULE WptIsoLookupRule(_In_ PEPROCESS Process, _In_ ULONG Use)
+{
+    PWPT_ISO_RULE snapshot[WPT_ISO_MAX_RULES];
+    ULONG count = 0;
+    ULONG index;
+    PWPT_ISO_RULE found = NULL;
+    KIRQL irql;
+    PLIST_ENTRY entry;
+
+    if (Process == NULL || WptIsoRuleCountFor(Use) == 0)
+    {
+        return NULL;
+    }
+
+    // 锁内只做「候选规则 + 引用」，锁外再做可能触发分配 / 缺页的路径比较
+    KeAcquireSpinLock(&g_IsoLock, &irql);
+    for (entry = g_IsoRuleList.Flink;
+         entry != &g_IsoRuleList && count < WPT_ISO_MAX_RULES;
+         entry = entry->Flink)
+    {
+        PWPT_ISO_RULE rule = CONTAINING_RECORD(entry, WPT_ISO_RULE, Link);
+
+        if (!WptIsoRuleApplies(rule, Use))
+        {
+            continue;
+        }
+
+        InterlockedIncrement(&rule->RefCount);
+        snapshot[count] = rule;
+        count++;
+    }
+    KeReleaseSpinLock(&g_IsoLock, irql);
+
+    for (index = 0; index < count; index++)
+    {
+        if (WptIsoMatchProcess(Process, snapshot[index]))
+        {
+            found = snapshot[index];
+            break;
+        }
+    }
+
+    for (index = 0; index < count; index++)
+    {
+        if (snapshot[index] != found)
+        {
+            WptIsoReleaseRule(snapshot[index]);
+        }
+    }
+
+    return found;
+}
+
+// 复制一段路径并按小写保存；TrimTrailingSlash 用于把目录条目统一成不带结尾反斜杠的形态
+static PWCHAR WptIsoCopyPath(
+    _In_reads_(Chars) const WCHAR* Text,
+    _In_ ULONG Chars,
+    _In_ BOOLEAN TrimTrailingSlash,
+    _Out_ PULONG OutChars)
+{
+    ULONG index;
+    ULONG length = Chars;
+    PWCHAR copy;
+
+    *OutChars = 0;
+
+    if (Text == NULL || Chars == 0 || Chars > WPT_ISO_MAX_CHARS)
+    {
+        return NULL;
+    }
+
+    if (TrimTrailingSlash)
+    {
+        while (length > 1 && Text[length - 1] == L'\\')
+        {
+            length--;
+        }
+    }
+
+    copy = (PWCHAR)ExAllocatePoolUninitialized(
+        NonPagedPoolNx, WPT_ISO_PATH_BYTES(length), WPT_ISO_POOL_TAG);
+    if (copy == NULL)
+    {
+        return NULL;
+    }
+
+    for (index = 0; index < length; index++)
+    {
+        copy[index] = WptIsoLowerChar(Text[index]);
+    }
+    copy[length] = UNICODE_NULL;
+
+    *OutChars = length;
+    return copy;
+}
+
+// 解析并登记一条隔离规则。输入布局见 WPT_ISO_ADD_REQUEST。
+// 任何长度 / 字段 / 结尾 NUL 不符都直接失败，不猜测、不部分生效。
+static NTSTATUS WptIsoAddRule(_In_opt_ PVOID Buffer, _In_ ULONG InputLength)
+{
+    PWPT_ISO_ADD_REQUEST request;
+    PWPT_ISO_RULE rule = NULL;
+    PWCHAR imageName;
+    PWCHAR pathText[WPT_ISO_MAX_PATHS];
+    ULONG pathChars[WPT_ISO_MAX_PATHS];
+    ULONG pathPermissions[WPT_ISO_MAX_PATHS];
+    ULONG offset;
+    ULONG index;
+    KIRQL irql;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    RtlZeroMemory(pathText, sizeof(pathText));
+    RtlZeroMemory(pathChars, sizeof(pathChars));
+    RtlZeroMemory(pathPermissions, sizeof(pathPermissions));
+
+    if (Buffer == NULL || InputLength < sizeof(WPT_ISO_ADD_REQUEST))
+    {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    request = (PWPT_ISO_ADD_REQUEST)Buffer;
+
+    // 1) 头部字段校验
+    if (request->ImageChars == 0
+        || request->ImageChars > WPT_ISO_MAX_CHARS
+        || request->Scope > WPT_ISO_SCOPE_NAME
+        || request->DiskMode > WPT_ISO_DISK_WHITELIST
+        || request->WindowPolicy > WPT_ISO_POLICY_STATUS
+        || request->ProcessPolicy > WPT_ISO_POLICY_STATUS
+        || request->PathCount > WPT_ISO_MAX_PATHS)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    // 黑白名单没有条目等于不限制，没有意义，按参数错误处理
+    if (request->DiskMode != WPT_ISO_DISK_OFF && request->PathCount == 0)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    // 2) 进程映像路径
+    offset = sizeof(WPT_ISO_ADD_REQUEST);
+    if (InputLength - offset < WPT_ISO_PATH_BYTES(request->ImageChars))
+    {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    imageName = (PWCHAR)((PUCHAR)Buffer + offset);
+    if (imageName[request->ImageChars] != UNICODE_NULL || imageName[0] != L'\\')
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    offset += WPT_ISO_PATH_BYTES(request->ImageChars);
+
+    // 3) 磁盘规则条目
+    for (index = 0; index < request->PathCount; index++)
+    {
+        ULONG chars;
+        ULONG permissions;
+
+        if (InputLength - offset < sizeof(ULONG))
+        {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+
+        chars = *(PULONG)((PUCHAR)Buffer + offset);
+        offset += sizeof(ULONG);
+
+        if (chars == 0 || chars > WPT_ISO_MAX_CHARS)
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        // Permissions 紧跟在 Chars 之后：只接受约定的权限位，其余（含 0xFFFFFFFF）一律拒绝
+        if (InputLength - offset < sizeof(ULONG))
+        {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+
+        permissions = *(PULONG)((PUCHAR)Buffer + offset);
+        offset += sizeof(ULONG);
+
+        if ((permissions & ~WPT_ISO_PERM_ALL) != 0)
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        if (InputLength - offset < WPT_ISO_PATH_BYTES(chars))
+        {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+
+        pathText[index] = (PWCHAR)((PUCHAR)Buffer + offset);
+        if (pathText[index][chars] != UNICODE_NULL || pathText[index][0] != L'\\')
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        pathChars[index] = chars;
+        pathPermissions[index] = permissions;
+        offset += WPT_ISO_PATH_BYTES(chars);
+    }
+
+    // 4) 规则与路径一律从池里重新分配（不引用用户缓冲区）
+    rule = (PWPT_ISO_RULE)ExAllocatePoolUninitialized(
+        NonPagedPoolNx, sizeof(WPT_ISO_RULE), WPT_ISO_POOL_TAG);
+    if (rule == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(rule, sizeof(WPT_ISO_RULE));
+    rule->RefCount = 1;     // 链表持有的那份引用
+    rule->Scope = request->Scope;
+    rule->DiskMode = request->DiskMode;
+    rule->WindowPolicy = request->WindowPolicy;
+    rule->WindowStatus = request->WindowStatus;
+    rule->ProcessPolicy = request->ProcessPolicy;
+    rule->ProcessStatus = request->ProcessStatus;
+
+    rule->ImagePath = WptIsoCopyPath(
+        imageName, request->ImageChars, FALSE, &rule->ImageChars);
+    if (rule->ImagePath == NULL)
+    {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Cleanup;
+    }
+
+    for (index = 0; index < request->PathCount; index++)
+    {
+        rule->Paths[index] = WptIsoCopyPath(
+            pathText[index], pathChars[index], TRUE, &rule->PathChars[index]);
+        if (rule->Paths[index] == NULL)
+        {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto Cleanup;
+        }
+
+        rule->PathPermissions[index] = pathPermissions[index];
+        rule->PathCount++;
+    }
+
+    // 5) 登记（条数上限 32，超限返回资源不足）
+    KeAcquireSpinLock(&g_IsoLock, &irql);
+    if (g_IsoRuleCount >= WPT_ISO_MAX_RULES)
+    {
+        KeReleaseSpinLock(&g_IsoLock, irql);
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Cleanup;
+    }
+
+    InsertTailList(&g_IsoRuleList, &rule->Link);
+    g_IsoRuleCount++;
+    if (rule->DiskMode != WPT_ISO_DISK_OFF)
+    {
+        InterlockedIncrement(&g_IsoDiskRules);
+    }
+    if (rule->ProcessPolicy != WPT_ISO_POLICY_NORMAL)
+    {
+        InterlockedIncrement(&g_IsoProcessRules);
+    }
+    if (rule->WindowPolicy != WPT_ISO_POLICY_NORMAL)
+    {
+        InterlockedIncrement(&g_IsoWindowRules);
+    }
+    KeReleaseSpinLock(&g_IsoLock, irql);
+
+    rule = NULL;    // 已交给链表，下面不再释放
+
+    // 6) 需要时安装挂钩（失败只写 DbgPrint，规则其余部分继续生效）
+    WptIsoUpdateHooks();
+
+Cleanup:
+    if (rule != NULL)
+    {
+        WptIsoFreeRule(rule);
+    }
+
+    return status;
+}
+
+// 清空所有规则：先从链表摘下并标记退役，仍被查找方引用的由最后一个释放者回收
+static VOID WptIsoClearRules(VOID)
+{
+    LIST_ENTRY retired;
+    KIRQL irql;
+
+    InitializeListHead(&retired);
+
+    KeAcquireSpinLock(&g_IsoLock, &irql);
+    while (!IsListEmpty(&g_IsoRuleList))
+    {
+        InsertTailList(&retired, RemoveHeadList(&g_IsoRuleList));
+    }
+    g_IsoRuleCount = 0;
+    g_IsoDiskRules = 0;
+    g_IsoProcessRules = 0;
+    g_IsoWindowRules = 0;
+    KeReleaseSpinLock(&g_IsoLock, irql);
+
+    while (!IsListEmpty(&retired))
+    {
+        PWPT_ISO_RULE rule = CONTAINING_RECORD(RemoveHeadList(&retired), WPT_ISO_RULE, Link);
+
+        rule->Retired = TRUE;
+        WptIsoReleaseRule(rule);    // 丢掉链表持有的那份引用
+    }
+
+    // 没有规则需要拦截时立即卸载挂钩
+    WptIsoUpdateHooks();
+}
+
+static ULONG WptIsoQueryCount(VOID)
+{
+    ULONG count;
+    KIRQL irql;
+
+    if (!g_IsoInitialized)
+    {
+        return 0;
+    }
+
+    KeAcquireSpinLock(&g_IsoLock, &irql);
+    count = g_IsoRuleCount;
+    KeReleaseSpinLock(&g_IsoLock, irql);
+
+    return count;
+}
+
+// ------------------------------------------------------------------
+// 执行点 1：磁盘访问限制（打开 / 重命名移动 / 目录遍历）
+// ------------------------------------------------------------------
+
+// 目标路径命中的第一个条目的权限位（按条目顺序，先命中者为准）；
+// Covered 带出「目标是否位于任一条目之下」，白名单模式用它区分「不在条目内」（拒绝）
+// 与「在条目内」（按该条目的权限位判定）。
+static ULONG WptIsoPathPermissions(
+    _In_ PWPT_ISO_RULE Rule,
+    _In_reads_(PathChars) const WCHAR* Path,
+    _In_ ULONG PathChars,
+    _Out_ PBOOLEAN Covered)
+{
+    ULONG index;
+
+    *Covered = FALSE;
+
+    if (Rule == NULL || Path == NULL || PathChars == 0)
+    {
+        return 0;
+    }
+
+    for (index = 0; index < Rule->PathCount; index++)
+    {
+        if (Rule->Paths[index] == NULL)
+        {
+            continue;
+        }
+
+        if (WptIsoPathCoveredBy(Path, PathChars, Rule->Paths[index], Rule->PathChars[index]))
+        {
+            *Covered = TRUE;
+            return Rule->PathPermissions[index];
+        }
+    }
+
+    return 0;
+}
+
+// 统一入口：取当前请求的目标路径、调用者命中的磁盘规则与条目权限位。
+// 成功时返回持有引用的规则（调用方用 WptIsoReleaseRule 释放）；
+// 任何一步取不到信息（无规则 / IRQL 过高 / 调用者不是进程 / 路径查询失败）都返回 NULL：失败开放。
+static PWPT_ISO_RULE WptIsoResolveDiskTarget(
+    _In_ PFLT_CALLBACK_DATA Data,
+    _Out_ PULONG Permissions,
+    _Out_ PBOOLEAN Covered)
+{
+    PEPROCESS process;
+    PWPT_ISO_RULE rule;
+    PFLT_FILE_NAME_INFORMATION info = NULL;
+    BOOLEAN resolved = FALSE;
+
+    *Permissions = 0;
+    *Covered = FALSE;
+
+    if (!g_IsoInitialized || Data == NULL)
+    {
+        return NULL;
+    }
+
+    // 没有磁盘规则时直接放行，避免给全系统的文件操作增加路径查询开销
+    if (WptIsoRuleCountFor(WPT_ISO_USE_DISK) == 0)
+    {
+        return NULL;
+    }
+
+    // 进程映像路径与文件名查询都要求 PASSIVE_LEVEL，其余情况放行
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    {
+        return NULL;
+    }
+
+    process = FltGetRequestorProcess(Data);
+    if (process == NULL)
+    {
+        // 系统 / 内核发起的 I/O，没有可判定的调用者进程
+        return NULL;
+    }
+
+    rule = WptIsoLookupRule(process, WPT_ISO_USE_DISK);
+    if (rule == NULL)
+    {
+        return NULL;
+    }
+
+    if (NT_SUCCESS(FltGetFileNameInformation(
+            Data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &info))
+        && NT_SUCCESS(FltParseFileNameInformation(info)))
+    {
+        *Permissions = WptIsoPathPermissions(
+            rule, info->Name.Buffer, info->Name.Length / sizeof(WCHAR), Covered);
+        resolved = TRUE;
+    }
+
+    if (info != NULL)
+    {
+        FltReleaseFileNameInformation(info);
+    }
+
+    if (!resolved)
+    {
+        // 拿不到目标路径：不介入（失败开放）
+        WptIsoReleaseRule(rule);
+        return NULL;
+    }
+
+    return rule;
+}
+
+// 返回 TRUE 表示按隔离规则拒绝本次打开。
+// 权限位只作用于对应意图：0x01 拦截读（含执行）、0x02 拦截写；条目权限位为 0 时条目本身不拦截。
+static BOOLEAN WptIsoDiskDenied(_In_ PFLT_CALLBACK_DATA Data)
+{
+    ACCESS_MASK desiredAccess;
+    BOOLEAN wantsRead;
+    BOOLEAN wantsWrite;
+    ULONG permissions = 0;
+    BOOLEAN covered = FALSE;
+    PWPT_ISO_RULE rule;
+    BOOLEAN denied = FALSE;
+
+    if (Data == NULL || Data->Iopb->Parameters.Create.SecurityContext == NULL)
+    {
+        return FALSE;
+    }
+
+    desiredAccess = Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess;
+
+    // 读 / 写意图：EXECUTE 视作读；MAXIMUM_ALLOWED 无法预知具体权限，按可写处理
+    wantsRead = (desiredAccess & (FILE_READ_DATA | FILE_EXECUTE)) != 0;
+    wantsWrite = (desiredAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA)) != 0
+        || (desiredAccess & MAXIMUM_ALLOWED) != 0;
+
+    rule = WptIsoResolveDiskTarget(Data, &permissions, &covered);
+    if (rule == NULL)
+    {
+        return FALSE;
+    }
+
+    if (!covered)
+    {
+        // 白名单：不在条目内一律拒绝（保持原有语义）；黑名单：未命中条目即放行
+        denied = (rule->DiskMode == WPT_ISO_DISK_WHITELIST);
+    }
+    else
+    {
+        // 条目内部继续按权限位生效
+        denied = ((permissions & WPT_ISO_PERM_DENY_READ) != 0 && wantsRead)
+            || ((permissions & WPT_ISO_PERM_DENY_WRITE) != 0 && wantsWrite);
+    }
+
+    WptIsoReleaseRule(rule);
+    return denied;
+}
+
+// 重命名请求的固定头部（FileRenameInformation 与 FileRenameInformationEx 布局一致）：
+//   ULONG Flags（标准类为 BOOLEAN ReplaceIfExists + 3 字节填充）; HANDLE RootDirectory;
+//   ULONG FileNameLength; WCHAR FileName[...]
+typedef struct _WPT_ISO_RENAME_INFORMATION
+{
+    ULONG Flags;
+    HANDLE RootDirectory;
+    ULONG FileNameLength;
+    WCHAR FileName[1];
+} WPT_ISO_RENAME_INFORMATION, *PWPT_ISO_RENAME_INFORMATION;
+
+C_ASSERT(FIELD_OFFSET(WPT_ISO_RENAME_INFORMATION, RootDirectory) == 8);
+C_ASSERT(FIELD_OFFSET(WPT_ISO_RENAME_INFORMATION, FileName) == 20);
+
+// 返回 TRUE 表示按隔离规则拒绝本次重命名 / 移动。
+// 命中条目：带 0x08 一律拒绝；只带 0x10 时仅拒绝真正的移动（新旧父目录不同）。
+// 取不到源路径、目标路径或请求结构不完整时一律放行（失败开放）。
+static BOOLEAN WptIsoRenameDenied(_In_ PFLT_CALLBACK_DATA Data)
+{
+    FILE_INFORMATION_CLASS informationClass;
+    PWPT_ISO_RENAME_INFORMATION rename;
+    ULONG inputLength;
+    ULONG permissions;
+    BOOLEAN covered = FALSE;
+    BOOLEAN denied = FALSE;
+    PEPROCESS process;
+    PWPT_ISO_RULE rule;
+    PFLT_FILE_NAME_INFORMATION info = NULL;
+    PFLT_FILE_NAME_INFORMATION destination = NULL;
+
+    if (Data == NULL || !g_IsoInitialized)
+    {
+        return FALSE;
+    }
+
+    informationClass = Data->Iopb->Parameters.SetFileInformation.FileInformationClass;
+    if (informationClass != FileRenameInformation
+        && informationClass != FileRenameInformationEx)
+    {
+        return FALSE;
+    }
+
+    if (WptIsoRuleCountFor(WPT_ISO_USE_DISK) == 0)
+    {
+        return FALSE;
+    }
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    {
+        return FALSE;
+    }
+
+    process = FltGetRequestorProcess(Data);
+    if (process == NULL)
+    {
+        return FALSE;
+    }
+
+    rule = WptIsoLookupRule(process, WPT_ISO_USE_DISK);
+    if (rule == NULL)
+    {
+        return FALSE;
+    }
+
+    // 1) 被重命名的文件本身是否命中条目
+    if (!NT_SUCCESS(FltGetFileNameInformation(
+            Data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &info))
+        || !NT_SUCCESS(FltParseFileNameInformation(info)))
+    {
+        goto Cleanup;
+    }
+
+    permissions = WptIsoPathPermissions(
+        rule, info->Name.Buffer, info->Name.Length / sizeof(WCHAR), &covered);
+    if (!covered || permissions == 0)
+    {
+        goto Cleanup;
+    }
+
+    // 2) 禁止重命名：同目录改名与跨目录移动都拒绝
+    if ((permissions & WPT_ISO_PERM_DENY_RENAME) != 0)
+    {
+        denied = TRUE;
+        goto Cleanup;
+    }
+
+    // 3) 禁止移动：只有新旧父目录不同（真正的移动）才拒绝，同目录改名放行
+    if ((permissions & WPT_ISO_PERM_DENY_MOVE) != 0)
+    {
+        ULONG nameOffset = (ULONG)FIELD_OFFSET(WPT_ISO_RENAME_INFORMATION, FileName);
+
+        inputLength = Data->Iopb->Parameters.SetFileInformation.Length;
+        rename = (PWPT_ISO_RENAME_INFORMATION)Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
+
+        // 结构不全就不猜：直接放行
+        if (rename == NULL
+            || inputLength < nameOffset
+            || rename->FileNameLength == 0
+            || (rename->FileNameLength % sizeof(WCHAR)) != 0
+            || rename->FileNameLength > inputLength - nameOffset)
+        {
+            goto Cleanup;
+        }
+
+        // 目标路径由过滤管理器解析（正确处理 RootDirectory 相对路径）
+        if (NT_SUCCESS(FltGetDestinationFileNameInformation(
+                Data->Iopb->TargetInstance,
+                Data->Iopb->TargetFileObject,
+                rename->RootDirectory,
+                rename->FileName,
+                rename->FileNameLength,
+                FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT,
+                &destination))
+            && destination != NULL)
+        {
+            if (NT_SUCCESS(FltParseFileNameInformation(destination)))
+            {
+                // 规范化名字的 ParentDir 带结尾反斜杠，两侧同一形态，直接比内容
+                denied = !WptUnicodeEqualsNoCase(&info->ParentDir, &destination->ParentDir);
+            }
+
+            FltReleaseFileNameInformation(destination);
+            destination = NULL;
+        }
+    }
+
+Cleanup:
+    if (info != NULL)
+    {
+        FltReleaseFileNameInformation(info);
+    }
+
+    WptIsoReleaseRule(rule);
+    return denied;
+}
+
+// ------------------------------------------------------------------
+// 执行点 1 续：目录遍历限制
+// ------------------------------------------------------------------
+
+// 目录查询记录的公共布局参数：所有布局 NextEntryOffset 都在 0，
+// FileNameLength 与 FileName 的偏移随信息类不同（FileNamesInformation 的头部只有 12 字节）
+typedef struct _WPT_ISO_DIR_LAYOUT
+{
+    ULONG HeaderSize;       // 固定头部长度（等于 FileName 偏移）
+    ULONG NameOffset;       // FileName 相对记录起点的偏移
+    ULONG LengthOffset;     // FileNameLength 相对记录起点的偏移
+} WPT_ISO_DIR_LAYOUT, *PWPT_ISO_DIR_LAYOUT;
+
+// 按信息类给出记录布局；不支持的布局返回 FALSE（调用方按「不处理」放行）
+static BOOLEAN WptIsoDirLayout(
+    _In_ FILE_INFORMATION_CLASS InformationClass,
+    _Out_ PWPT_ISO_DIR_LAYOUT Layout)
+{
+    if (Layout == NULL)
+    {
+        return FALSE;
+    }
+
+    switch (InformationClass)
+    {
+    case FileDirectoryInformation:
+        Layout->NameOffset = FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileName);
+        Layout->LengthOffset = FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileNameLength);
+        break;
+
+    case FileFullDirectoryInformation:
+        Layout->NameOffset = FIELD_OFFSET(FILE_FULL_DIR_INFORMATION, FileName);
+        Layout->LengthOffset = FIELD_OFFSET(FILE_FULL_DIR_INFORMATION, FileNameLength);
+        break;
+
+    case FileBothDirectoryInformation:
+        Layout->NameOffset = FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, FileName);
+        Layout->LengthOffset = FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, FileNameLength);
+        break;
+
+    case FileNamesInformation:
+        Layout->NameOffset = FIELD_OFFSET(FILE_NAMES_INFORMATION, FileName);
+        Layout->LengthOffset = FIELD_OFFSET(FILE_NAMES_INFORMATION, FileNameLength);
+        break;
+
+    case FileIdFullDirectoryInformation:
+        Layout->NameOffset = FIELD_OFFSET(FILE_ID_FULL_DIR_INFORMATION, FileName);
+        Layout->LengthOffset = FIELD_OFFSET(FILE_ID_FULL_DIR_INFORMATION, FileNameLength);
+        break;
+
+    case FileIdBothDirectoryInformation:
+        Layout->NameOffset = FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileName);
+        Layout->LengthOffset = FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileNameLength);
+        break;
+
+    case FileIdExtdDirectoryInformation:
+        Layout->NameOffset = FIELD_OFFSET(FILE_ID_EXTD_DIR_INFORMATION, FileName);
+        Layout->LengthOffset = FIELD_OFFSET(FILE_ID_EXTD_DIR_INFORMATION, FileNameLength);
+        break;
+
+    case FileIdExtdBothDirectoryInformation:
+        Layout->NameOffset = FIELD_OFFSET(FILE_ID_EXTD_BOTH_DIR_INFORMATION, FileName);
+        Layout->LengthOffset = FIELD_OFFSET(FILE_ID_EXTD_BOTH_DIR_INFORMATION, FileNameLength);
+        break;
+
+    case FileId64ExtdDirectoryInformation:
+        Layout->NameOffset = FIELD_OFFSET(FILE_ID_64_EXTD_DIR_INFORMATION, FileName);
+        Layout->LengthOffset = FIELD_OFFSET(FILE_ID_64_EXTD_DIR_INFORMATION, FileNameLength);
+        break;
+
+    case FileId64ExtdBothDirectoryInformation:
+        Layout->NameOffset = FIELD_OFFSET(FILE_ID_64_EXTD_BOTH_DIR_INFORMATION, FileName);
+        Layout->LengthOffset = FIELD_OFFSET(FILE_ID_64_EXTD_BOTH_DIR_INFORMATION, FileNameLength);
+        break;
+
+    case FileIdAllExtdDirectoryInformation:
+        Layout->NameOffset = FIELD_OFFSET(FILE_ID_ALL_EXTD_DIR_INFORMATION, FileName);
+        Layout->LengthOffset = FIELD_OFFSET(FILE_ID_ALL_EXTD_DIR_INFORMATION, FileNameLength);
+        break;
+
+    case FileIdAllExtdBothDirectoryInformation:
+        Layout->NameOffset = FIELD_OFFSET(FILE_ID_ALL_EXTD_BOTH_DIR_INFORMATION, FileName);
+        Layout->LengthOffset = FIELD_OFFSET(FILE_ID_ALL_EXTD_BOTH_DIR_INFORMATION, FileNameLength);
+        break;
+
+    default:
+        return FALSE;
+    }
+
+    Layout->HeaderSize = Layout->NameOffset;
+    return Layout->HeaderSize >= sizeof(ULONG)
+        && Layout->LengthOffset + sizeof(ULONG) <= Layout->HeaderSize;
+}
+
+// 子项是否正好是某条带 0x40 的条目（条目 = 当前目录 + '\' + 子项名，按路径边界精确相等）。
+// 只隐藏条目本身，不影响该条目内部的枚举（那是 0x20 的职责）。
+static BOOLEAN WptIsoEntryHidden(
+    _In_ PWPT_ISO_RULE Rule,
+    _In_reads_(DirChars) const WCHAR* DirPath,
+    _In_ ULONG DirChars,
+    _In_reads_(NameChars) const WCHAR* Name,
+    _In_ ULONG NameChars)
+{
+    ULONG index;
+
+    if (Rule == NULL || DirPath == NULL || Name == NULL || NameChars == 0)
+    {
+        return FALSE;
+    }
+
+    for (index = 0; index < Rule->PathCount; index++)
+    {
+        const WCHAR* entry;
+        ULONG entryChars;
+
+        if (Rule->Paths[index] == NULL
+            || (Rule->PathPermissions[index] & WPT_ISO_PERM_HIDE) == 0)
+        {
+            continue;
+        }
+
+        entry = Rule->Paths[index];
+        entryChars = Rule->PathChars[index];
+
+        if (entryChars != DirChars + 1 + NameChars || entry[DirChars] != L'\\')
+        {
+            continue;
+        }
+
+        if (WptIsoEqualsLower(DirPath, DirChars, entry, DirChars)
+            && WptIsoEqualsLower(Name, NameChars, entry + DirChars + 1, NameChars))
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+// 目录查询结果过滤：把命中「不被遍历到」的子项从缓冲区里就地压缩删除。
+// 返回 TRUE 表示已改写缓冲区；任何结构异常都直接放弃（不改动缓冲区，失败开放）。
+static BOOLEAN WptIsoFilterDirectoryBuffer(
+    _In_ PFLT_CALLBACK_DATA Data,
+    _In_ PWPT_ISO_RULE Rule,
+    _In_reads_(DirChars) const WCHAR* DirPath,
+    _In_ ULONG DirChars)
+{
+    PUCHAR buffer;
+    WPT_ISO_DIR_LAYOUT layout;
+    ULONG infoLength;
+    ULONG offset;
+    ULONG recordCount;
+    ULONG writeOffset;
+    ULONG previousOffset;
+    BOOLEAN anyKept;
+    BOOLEAN removed;
+
+    if (Data == NULL || Rule == NULL || DirPath == NULL || DirChars == 0
+        || Rule->PathCount == 0)
+    {
+        return FALSE;
+    }
+
+    if (!WptIsoDirLayout(
+            Data->Iopb->Parameters.DirectoryControl.QueryDirectory.FileInformationClass,
+            &layout))
+    {
+        return FALSE;
+    }
+
+    if (Data->IoStatus.Information == 0 || Data->IoStatus.Information > MAXULONG)
+    {
+        return FALSE;
+    }
+
+    infoLength = (ULONG)Data->IoStatus.Information;
+
+    // 缓冲区访问顺序：pre-op 已调用 FltLockUserBuffer，post-op 优先用 MDL 映射；
+    // 系统缓冲区则直接用 DirectoryBuffer；两者都取不到时不改动
+    if (Data->Iopb->Parameters.DirectoryControl.QueryDirectory.MdlAddress != NULL)
+    {
+        buffer = (PUCHAR)MmGetSystemAddressForMdlSafe(
+            Data->Iopb->Parameters.DirectoryControl.QueryDirectory.MdlAddress,
+            NormalPagePriority | MdlMappingNoExecute);
+    }
+    else if ((Data->Flags & FLTFL_CALLBACK_DATA_SYSTEM_BUFFER) != 0)
+    {
+        buffer = (PUCHAR)Data->Iopb->Parameters.DirectoryControl.QueryDirectory.DirectoryBuffer;
+    }
+    else
+    {
+        return FALSE;
+    }
+
+    if (buffer == NULL)
+    {
+        return FALSE;
+    }
+
+    // 第一遍：只做结构校验，任何异常都在改动之前放弃，保证不会写到缓冲区之外
+    offset = 0;
+    recordCount = 0;
+    while (offset < infoLength)
+    {
+        ULONG remaining = infoLength - offset;
+        ULONG nameStart;
+        ULONG nameLength;
+        ULONG next;
+
+        if (remaining < layout.HeaderSize)
+        {
+            return FALSE;
+        }
+
+        nameLength = *(const ULONG*)(buffer + offset + layout.LengthOffset);
+        if ((nameLength & (sizeof(WCHAR) - 1)) != 0)
+        {
+            return FALSE;
+        }
+
+        nameStart = offset + layout.NameOffset;
+        if (nameStart > infoLength || nameLength > infoLength - nameStart)
+        {
+            return FALSE;
+        }
+
+        next = *(const ULONG*)(buffer + offset);
+        if (next == 0)
+        {
+            break;      // 最后一条记录
+        }
+
+        // NextEntryOffset 不能压到本条记录尾部，也不能越过缓冲区末尾
+        if (next < layout.NameOffset + nameLength || next > remaining)
+        {
+            return FALSE;
+        }
+
+        offset += next;
+        recordCount++;
+
+        // 每条记录至少 HeaderSize 字节，条数不可能更多：超过即视为链表异常
+        if (recordCount > infoLength / layout.HeaderSize)
+        {
+            return FALSE;
+        }
+    }
+
+    // 第二遍：就地压缩，保留项整体前移并修正前一项的 NextEntryOffset，最后一项置 0
+    offset = 0;
+    writeOffset = 0;
+    previousOffset = 0;
+    anyKept = FALSE;
+    removed = FALSE;
+
+    while (offset < infoLength)
+    {
+        ULONG next = *(const ULONG*)(buffer + offset);
+        ULONG recordLength = (next != 0) ? next : (infoLength - offset);
+        const WCHAR* name = (const WCHAR*)(buffer + offset + layout.NameOffset);
+        ULONG nameChars = *(const ULONG*)(buffer + offset + layout.LengthOffset) / sizeof(WCHAR);
+
+        if (WptIsoEntryHidden(Rule, DirPath, DirChars, name, nameChars))
+        {
+            removed = TRUE;
+        }
+        else
+        {
+            if (writeOffset != offset)
+            {
+                RtlMoveMemory(buffer + writeOffset, buffer + offset, recordLength);
+            }
+
+            *(PULONG)(buffer + writeOffset) = 0;
+
+            if (anyKept)
+            {
+                *(PULONG)(buffer + previousOffset) = writeOffset - previousOffset;
+            }
+
+            previousOffset = writeOffset;
+            anyKept = TRUE;
+            writeOffset += recordLength;
+        }
+
+        if (next == 0)
+        {
+            break;
+        }
+
+        offset += next;
+    }
+
+    if (!removed)
+    {
+        return FALSE;
+    }
+
+    Data->IoStatus.Information = anyKept ? writeOffset : 0;
+    return TRUE;
+}
+
+// 目录查询前创建、post-op 使用并释放的上下文：保存 pre 阶段解析好的目录名与命中的规则，
+// 避免 post-op 再次查询文件名（post 里 FltGetFileNameInformation 可能失败且开销更大）
+typedef struct _WPT_ISO_DIR_CONTEXT
+{
+    PFLT_FILE_NAME_INFORMATION Info;    // 目标目录的规范名（含结尾反斜杠，使用时再裁剪）
+    PWPT_ISO_RULE Rule;                 // 持有引用的磁盘隔离规则
+} WPT_ISO_DIR_CONTEXT, *PWPT_ISO_DIR_CONTEXT;
+
+static VOID WptIsoFreeDirContext(_In_opt_ PVOID Context)
+{
+    PWPT_ISO_DIR_CONTEXT context = (PWPT_ISO_DIR_CONTEXT)Context;
+
+    if (context == NULL)
+    {
+        return;
+    }
+
+    if (context->Info != NULL)
+    {
+        FltReleaseFileNameInformation(context->Info);
+    }
+
+    if (context->Rule != NULL)
+    {
+        WptIsoReleaseRule(context->Rule);
+    }
+
+    ExFreePoolWithTag(context, WPT_ISO_POOL_TAG);
+}
+
+// 规则里是否存在带「不被遍历到」（0x40）的条目；没有就不必挂 post-op 过滤
+static BOOLEAN WptIsoRuleHasHide(_In_ PWPT_ISO_RULE Rule)
+{
+    ULONG index;
+
+    if (Rule == NULL)
+    {
+        return FALSE;
+    }
+
+    for (index = 0; index < Rule->PathCount; index++)
+    {
+        if ((Rule->PathPermissions[index] & WPT_ISO_PERM_HIDE) != 0)
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+// 目录查询前：目标目录命中条目且带 0x20 时拒绝；其余情况在需要隐藏子项时锁定缓冲区并挂 post
+static FLT_PREOP_CALLBACK_STATUS WptIsoPreDirectoryControl(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
+{
+    PEPROCESS process;
+    PWPT_ISO_RULE rule;
+    PWPT_ISO_DIR_CONTEXT context;
+    PFLT_FILE_NAME_INFORMATION info = NULL;
+    const WCHAR* dirPath;
+    ULONG dirChars;
+    ULONG permissions = 0;
+    BOOLEAN covered = FALSE;
+
+    UNREFERENCED_PARAMETER(FltObjects);
+
+    // 只有目录查询需要处理；通知类请求不挂 post
+    if (Data == NULL
+        || CompletionContext == NULL
+        || Data->Iopb->MinorFunction != IRP_MN_QUERY_DIRECTORY)
+    {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    // 没有磁盘规则时既不判定也不挂 post，避免全系统枚举增加开销
+    if (!g_IsoInitialized || WptIsoRuleCountFor(WPT_ISO_USE_DISK) == 0)
+    {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    // 文件名查询与锁用户缓冲区都要求 PASSIVE_LEVEL
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    process = FltGetRequestorProcess(Data);
+    if (process == NULL)
+    {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    rule = WptIsoLookupRule(process, WPT_ISO_USE_DISK);
+    if (rule == NULL)
+    {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    if (!NT_SUCCESS(FltGetFileNameInformation(
+            Data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &info))
+        || !NT_SUCCESS(FltParseFileNameInformation(info)))
+    {
+        if (info != NULL)
+        {
+            FltReleaseFileNameInformation(info);
+        }
+
+        WptIsoReleaseRule(rule);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    dirPath = info->Name.Buffer;
+    dirChars = info->Name.Length / sizeof(WCHAR);
+
+    // 去掉结尾反斜杠，与条目保存形态（无结尾反斜杠）统一
+    while (dirChars > 0 && dirPath[dirChars - 1] == L'\\')
+    {
+        dirChars--;
+    }
+
+    permissions = WptIsoPathPermissions(rule, dirPath, dirChars, &covered);
+    if (covered && (permissions & WPT_ISO_PERM_DENY_TRAVERSE) != 0)
+    {
+        FltReleaseFileNameInformation(info);
+        WptIsoReleaseRule(rule);
+        return WptFileDeny(Data);
+    }
+
+    // 没有「不被遍历到」条目时，post 无事可做：不锁定缓冲区，也不挂回调
+    if (!WptIsoRuleHasHide(rule))
+    {
+        FltReleaseFileNameInformation(info);
+        WptIsoReleaseRule(rule);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    context = (PWPT_ISO_DIR_CONTEXT)ExAllocatePoolUninitialized(
+        NonPagedPoolNx, sizeof(WPT_ISO_DIR_CONTEXT), WPT_ISO_POOL_TAG);
+    if (context == NULL)
+    {
+        FltReleaseFileNameInformation(info);
+        WptIsoReleaseRule(rule);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    context->Info = info;
+    context->Rule = rule;       // 所有权转交上下文，post 统一释放
+
+    // 目录结果常见为用户态缓冲区，post-op 若没有 MDL 就无法安全改写；
+    // 在 pre-op（PASSIVE）锁住缓冲区，post 即可通过 MDL 系统地址就地过滤
+    if (!NT_SUCCESS(FltLockUserBuffer(Data)))
+    {
+        WptIsoFreeDirContext(context);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    *CompletionContext = context;
+    return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+}
+
+// 目录查询后：按「不被遍历到」剔除结果中的子项（失败开放，异常时原样返回）
+static FLT_POSTOP_CALLBACK_STATUS WptIsoPostDirectoryControl(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_opt_ PVOID CompletionContext,
+    _In_ FLT_POST_OPERATION_FLAGS Flags)
+{
+    PWPT_ISO_DIR_CONTEXT context = (PWPT_ISO_DIR_CONTEXT)CompletionContext;
+    const WCHAR* dirPath;
+    ULONG dirChars;
+
+    UNREFERENCED_PARAMETER(FltObjects);
+
+    if (context == NULL)
+    {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    if ((Flags & FLTFL_POST_OPERATION_DRAINING) != 0)
+    {
+        WptIsoFreeDirContext(context);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    if (Data == NULL
+        || !g_IsoInitialized
+        || Data->Iopb->MinorFunction != IRP_MN_QUERY_DIRECTORY
+        || !NT_SUCCESS(Data->IoStatus.Status)
+        || Data->IoStatus.Information == 0
+        || Data->IoStatus.Information > MAXULONG
+        || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    {
+        WptIsoFreeDirContext(context);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    dirPath = context->Info->Name.Buffer;
+    dirChars = context->Info->Name.Length / sizeof(WCHAR);
+
+    // 去掉结尾反斜杠，与条目保存形态（无结尾反斜杠）统一
+    while (dirChars > 0 && dirPath[dirChars - 1] == L'\\')
+    {
+        dirChars--;
+    }
+
+    WptIsoFilterDirectoryBuffer(Data, context->Rule, dirPath, dirChars);
+    WptIsoFreeDirContext(context);
+    return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+// ------------------------------------------------------------------
+// 执行点 2 / 3：内联挂钩基础设施
+// ------------------------------------------------------------------
+
+// 解析 ModRM（含 SIB 与位移）后的下一个字节偏移，越界返回 0。
+// RipRelative 标记「相对当前指令」的寻址：搬到 trampoline 后地址会失效，调用方必须拒绝。
+static ULONG WptIsoSkipModRm(
+    _In_reads_(Maximum) const UCHAR* Code,
+    _In_ ULONG Maximum,
+    _In_ ULONG Position,
+    _Out_opt_ PUCHAR RegisterField,
+    _Out_opt_ PBOOLEAN RipRelative)
+{
+    UCHAR modrm;
+    UCHAR mod;
+    UCHAR rm;
+    UCHAR sib;
+
+    if (RipRelative != NULL)
+    {
+        *RipRelative = FALSE;
+    }
+
+    if (Position >= Maximum)
+    {
+        return 0;
+    }
+
+    modrm = Code[Position];
+    Position++;
+    mod = (UCHAR)(modrm >> 6);
+    rm = (UCHAR)(modrm & 0x07);
+
+    if (RegisterField != NULL)
+    {
+        *RegisterField = (UCHAR)((modrm >> 3) & 0x07);
+    }
+
+    if (mod == 0x03)
+    {
+        return Position;    // 寄存器寻址，没有位移
+    }
+
+    if (rm == 0x04)
+    {
+        if (Position >= Maximum)
+        {
+            return 0;
+        }
+
+        sib = Code[Position];
+        Position++;
+        if (mod == 0 && (sib & 0x07) == 0x05)
+        {
+            // SIB 无基址 + disp32：绝对地址，搬迁后依然有效
+            Position += 4;
+        }
+    }
+
+    if (mod == 0)
+    {
+        if (rm == 0x05)
+        {
+            Position += 4;
+            if (RipRelative != NULL)
+            {
+                *RipRelative = TRUE;
+            }
+        }
+    }
+    else if (mod == 1)
+    {
+        Position += 1;
+    }
+    else
+    {
+        Position += 4;
+    }
+
+    return (Position <= Maximum) ? Position : 0;
+}
+
+// 解析一条 x64 指令的长度；不认识（含相对跳转 / RIP 相对寻址）返回 0。
+// 只用于找出 prologue 的指令边界，不做完整反汇编。
+static ULONG WptIsoInstructionLength(
+    _In_reads_(Maximum) const UCHAR* Code,
+    _In_ ULONG Maximum)
+{
+    ULONG position = 0;
+    ULONG index;
+    ULONG next;
+    ULONG size;
+    UCHAR opcode;
+    UCHAR reg = 0;
+    BOOLEAN ripRelative = FALSE;
+    BOOLEAN operand16 = FALSE;
+    BOOLEAN rexW = FALSE;
+
+    if (Code == NULL || Maximum == 0)
+    {
+        return 0;
+    }
+
+    // 1) 传统前缀（最多 4 个）
+    for (index = 0; index < 4 && position < Maximum; index++)
+    {
+        UCHAR value = Code[position];
+
+        if (value == 0x66)
+        {
+            operand16 = TRUE;
+            position++;
+            continue;
+        }
+
+        if (value == 0xF0 || value == 0xF2 || value == 0xF3
+            || value == 0x2E || value == 0x36 || value == 0x3E || value == 0x26
+            || value == 0x64 || value == 0x65 || value == 0x67)
+        {
+            position++;
+            continue;
+        }
+
+        break;
+    }
+
+    // 2) REX
+    if (position < Maximum && Code[position] >= 0x40 && Code[position] <= 0x4F)
+    {
+        rexW = (Code[position] & 0x08) != 0;
+        position++;
+    }
+
+    if (position >= Maximum)
+    {
+        return 0;
+    }
+
+    opcode = Code[position];
+    position++;
+
+    switch (opcode)
+    {
+    case 0x90:      // nop
+    case 0xC3:      // ret
+    case 0xCC:      // int3
+        return position;
+
+    case 0x0F:
+        // 双字节指令：只覆盖常见且无立即数的安全子集
+        if (position >= Maximum)
+        {
+            return 0;
+        }
+
+        opcode = Code[position];
+        position++;
+
+        switch (opcode)
+        {
+        case 0x05:  // syscall
+        case 0x0B:  // ud2
+        case 0x31:  // rdtsc
+            return position;
+
+        case 0x10: case 0x11: case 0x18: case 0x19: case 0x1E: case 0x1F:
+        case 0x28: case 0x29:
+        case 0x44: case 0x45: case 0x54: case 0x55: case 0x56: case 0x57:
+        case 0x58: case 0x59: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+        case 0x6F: case 0x7F: case 0xAE: case 0xAF:
+        case 0xB6: case 0xB7: case 0xBE: case 0xBF:
+        case 0xC8: case 0xC9: case 0xCA: case 0xCB:
+        case 0xCC: case 0xCD: case 0xCE: case 0xCF:
+        case 0xEF:
+            next = WptIsoSkipModRm(Code, Maximum, position, &reg, &ripRelative);
+            if (next == 0 || ripRelative)
+            {
+                return 0;
+            }
+            return next;
+
+        case 0x70: case 0x71: case 0x72: case 0x73: case 0xBA:
+            // 带 imm8 的组指令
+            next = WptIsoSkipModRm(Code, Maximum, position, &reg, &ripRelative);
+            if (next == 0 || ripRelative || next + 1 > Maximum)
+            {
+                return 0;
+            }
+            return next + 1;
+
+        default:
+            // 其余（含条件跳转 0x80 ~ 0x8F）一律放弃
+            return 0;
+        }
+
+    case 0x50: case 0x51: case 0x52: case 0x53:
+    case 0x54: case 0x55: case 0x56: case 0x57:
+    case 0x58: case 0x59: case 0x5A: case 0x5B:
+    case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+        // push / pop r64
+        return position;
+
+    case 0x6A:      // push imm8
+        return (position + 1 <= Maximum) ? position + 1 : 0;
+
+    case 0x68:      // push imm32
+        if (operand16)
+        {
+            return 0;
+        }
+        return (position + 4 <= Maximum) ? position + 4 : 0;
+
+    case 0xB0: case 0xB1: case 0xB2: case 0xB3:
+    case 0xB4: case 0xB5: case 0xB6: case 0xB7:
+        // mov r8, imm8
+        return (position + 1 <= Maximum) ? position + 1 : 0;
+
+    case 0xB8: case 0xB9: case 0xBA: case 0xBB:
+    case 0xBC: case 0xBD: case 0xBE: case 0xBF:
+        // mov r32 / r64, imm32 / imm64（系统调用序号的常见写法）
+        size = rexW ? 8 : 4;
+        return (position + size <= Maximum) ? position + size : 0;
+
+    case 0x80: case 0x82: case 0x83:
+        next = WptIsoSkipModRm(Code, Maximum, position, &reg, &ripRelative);
+        if (next == 0 || ripRelative || next + 1 > Maximum)
+        {
+            return 0;
+        }
+        return next + 1;
+
+    case 0x81:
+        next = WptIsoSkipModRm(Code, Maximum, position, &reg, &ripRelative);
+        if (next == 0 || ripRelative)
+        {
+            return 0;
+        }
+        size = operand16 ? 2 : 4;
+        return (next + size <= Maximum) ? next + size : 0;
+
+    case 0xC0: case 0xC1:
+        next = WptIsoSkipModRm(Code, Maximum, position, &reg, &ripRelative);
+        if (next == 0 || ripRelative || next + 1 > Maximum)
+        {
+            return 0;
+        }
+        return next + 1;
+
+    case 0xC6:
+        next = WptIsoSkipModRm(Code, Maximum, position, &reg, &ripRelative);
+        if (next == 0 || ripRelative || next + 1 > Maximum)
+        {
+            return 0;
+        }
+        return next + 1;
+
+    case 0xC7:
+        next = WptIsoSkipModRm(Code, Maximum, position, &reg, &ripRelative);
+        if (next == 0 || ripRelative)
+        {
+            return 0;
+        }
+        size = operand16 ? 2 : 4;
+        return (next + size <= Maximum) ? next + size : 0;
+
+    case 0xF6:
+        next = WptIsoSkipModRm(Code, Maximum, position, &reg, &ripRelative);
+        if (next == 0 || ripRelative)
+        {
+            return 0;
+        }
+        if (reg < 2)
+        {
+            return (next + 1 <= Maximum) ? next + 1 : 0;
+        }
+        return next;
+
+    case 0xF7:
+        next = WptIsoSkipModRm(Code, Maximum, position, &reg, &ripRelative);
+        if (next == 0 || ripRelative)
+        {
+            return 0;
+        }
+        if (reg < 2)
+        {
+            size = operand16 ? 2 : 4;
+            return (next + size <= Maximum) ? next + size : 0;
+        }
+        return next;
+
+    case 0x69:
+        next = WptIsoSkipModRm(Code, Maximum, position, &reg, &ripRelative);
+        if (next == 0 || ripRelative)
+        {
+            return 0;
+        }
+        size = operand16 ? 2 : 4;
+        return (next + size <= Maximum) ? next + size : 0;
+
+    case 0x6B:
+        next = WptIsoSkipModRm(Code, Maximum, position, &reg, &ripRelative);
+        if (next == 0 || ripRelative || next + 1 > Maximum)
+        {
+            return 0;
+        }
+        return next + 1;
+
+    case 0x00: case 0x01: case 0x02: case 0x03:
+    case 0x08: case 0x09: case 0x0A: case 0x0B:
+    case 0x10: case 0x11: case 0x12: case 0x13:
+    case 0x18: case 0x19: case 0x1A: case 0x1B:
+    case 0x20: case 0x21: case 0x22: case 0x23:
+    case 0x28: case 0x29: case 0x2A: case 0x2B:
+    case 0x30: case 0x31: case 0x32: case 0x33:
+    case 0x38: case 0x39: case 0x3A: case 0x3B:
+    case 0x63:
+    case 0x84: case 0x85: case 0x86: case 0x87:
+    case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x8D: case 0x8F:
+    case 0xD0: case 0xD1: case 0xD2: case 0xD3:
+    case 0xFE: case 0xFF:
+        next = WptIsoSkipModRm(Code, Maximum, position, &reg, &ripRelative);
+        if (next == 0 || ripRelative)
+        {
+            return 0;
+        }
+        return next;
+
+    case 0x04: case 0x0C: case 0x14: case 0x1C:
+    case 0x24: case 0x2C: case 0x34: case 0x3C:
+    case 0xA8:
+    case 0xCD:
+        // AL / imm8
+        return (position + 1 <= Maximum) ? position + 1 : 0;
+
+    case 0x05: case 0x0D: case 0x15: case 0x1D:
+    case 0x25: case 0x2D: case 0x35: case 0x3D:
+    case 0xA9:
+        // EAX / imm32
+        size = operand16 ? 2 : 4;
+        return (position + size <= Maximum) ? position + size : 0;
+
+    default:
+        // 相对跳转（0x7x / 0xE0 ~ 0xE3 / 0xE8 / 0xE9 / 0xEB）、moffs 等一律放弃
+        return 0;
+    }
+}
+
+// 分配一段可执行内存存放 trampoline：
+// 普通池内存默认 NX，且对池内存调用 MmProtectMdlSystemAddress 恒失败，
+// 因此直接申请 POOL_FLAG_NON_PAGED_EXECUTE（可执行非分页池，Win10 2004+ 支持）
+static PVOID WptIsoAllocExecutable(_In_ ULONG Size)
+{
+    PVOID memory;
+
+    memory = ExAllocatePool2(POOL_FLAG_NON_PAGED_EXECUTE, Size, WPT_ISO_HOOK_TAG);
+    if (memory == NULL)
+    {
+        return NULL;
+    }
+
+    RtlZeroMemory(memory, Size);
+    return memory;
+}
+
+// 补丁写入上下文（IPI 全 CPU 同步写入时使用）
+typedef struct _WPT_ISO_WRITE_CONTEXT
+{
+    PVOID Address;
+    const UCHAR* Bytes;
+    ULONG Length;
+    BOOLEAN Success;
+} WPT_ISO_WRITE_CONTEXT, *PWPT_ISO_WRITE_CONTEXT;
+
+// 在每个 CPU 的 IPI 回调里写入补丁：
+// KeIpiGenericCall 会让所有 CPU 同时停在回调内，此时没有任何线程在执行目标函数，
+// 多字节补丁对所有 CPU 而言是一次性出现的，不会出现半截指令。
+// 注意：这里不能动 CR0 —— 启用 VBS 的系统由虚拟机监控程序锁定 CR0.WP，清 WP 会直接 #GP 蓝屏。
+static ULONG_PTR WptIsoWriteOnAllCpus(_In_ ULONG_PTR Parameter)
+{
+    PWPT_ISO_WRITE_CONTEXT context = (PWPT_ISO_WRITE_CONTEXT)Parameter;
+
+    RtlCopyMemory(context->Address, context->Bytes, context->Length);
+    context->Success = TRUE;
+    return TRUE;
+}
+
+// 为只读内核代码页建立一份可写别名映射：
+// 手工填写 PFN（不设 MDL_SOURCE_IS_NONPAGED_POOL），MmMapLockedPagesSpecifyCache
+// 才会申请新的系统 PTE（可写），而不是直接返回原只读地址。
+// 注意：返回的映射地址已经包含 MDL 的 ByteOffset（对应 Address 本身），
+// 调用方不能再自行加页内偏移，否则会落到映射页之外触发 0x50。
+static NTSTATUS WptIsoMapWritableAlias(
+    _In_ PVOID Address,
+    _In_ ULONG Length,
+    _Out_ PVOID* Alias,
+    _Out_ PMDL* AliasMdl)
+{
+    PMDL mdl;
+    PFN_NUMBER* pfns;
+    ULONG pages;
+    ULONG index;
+    PUCHAR base = (PUCHAR)PAGE_ALIGN(Address);
+    PUCHAR last = (PUCHAR)Address + Length - 1;
+    PVOID mapping;
+
+    *Alias = NULL;
+    *AliasMdl = NULL;
+
+    pages = (ULONG)(((ULONG_PTR)last >> PAGE_SHIFT) - ((ULONG_PTR)base >> PAGE_SHIFT) + 1);
+    mdl = IoAllocateMdl(Address, Length, FALSE, FALSE, NULL);
+    if (mdl == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    MmInitializeMdl(mdl, Address, Length);
+    mdl->MdlFlags |= MDL_PAGES_LOCKED;
+
+    pfns = (PFN_NUMBER*)(mdl + 1);
+    for (index = 0; index < pages; index++)
+    {
+        PHYSICAL_ADDRESS physical = MmGetPhysicalAddress(base + ((ULONG_PTR)index << PAGE_SHIFT));
+        if (physical.QuadPart == 0)
+        {
+            IoFreeMdl(mdl);
+            return STATUS_UNSUCCESSFUL;
+        }
+
+        pfns[index] = (PFN_NUMBER)(physical.QuadPart >> PAGE_SHIFT);
+    }
+
+    mapping = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached, NULL, FALSE, NormalPagePriority);
+    if (mapping == NULL)
+    {
+        IoFreeMdl(mdl);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    *Alias = mapping;
+    *AliasMdl = mdl;
+    return STATUS_SUCCESS;
+}
+
+// 写入内核代码：
+// 通过可写别名映射把新字节写到目标物理页（不动 CR0，VBS 下合法），
+// 再用 KeIpiGenericCall 让所有 CPU 同时写入，保证多字节补丁原子生效。
+// 注意：__try 无法拦截内核系统地址上的页错误（会直接 0x50），
+// 因此这里不做“探测写”，完全依赖别名映射成功时 PTE 必然有效这一前提。
+static NTSTATUS WptIsoWriteCode(
+    _In_ PVOID Address,
+    _In_reads_bytes_(Length) const UCHAR* Bytes,
+    _In_ ULONG Length)
+{
+    PMDL aliasMdl = NULL;
+    PVOID alias = NULL;
+    NTSTATUS status;
+    WPT_ISO_WRITE_CONTEXT context;
+
+    if (Address == NULL || Bytes == NULL || Length == 0 || Length > WPT_ISO_PATCH_SIZE)
+    {
+        InterlockedExchange(&g_IsoLastWriteStatus, STATUS_INVALID_PARAMETER);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    {
+        InterlockedExchange(&g_IsoLastWriteStatus, STATUS_INVALID_DEVICE_STATE);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    status = WptIsoMapWritableAlias(Address, Length, &alias, &aliasMdl);
+    if (!NT_SUCCESS(status))
+    {
+        InterlockedExchange(&g_IsoLastWriteStatus, status);
+        DbgPrint("[WPT] 软件隔离：建立可写别名失败 0x%08X\n", status);
+        return status;
+    }
+
+    // MmMapLockedPagesSpecifyCache 返回的地址已包含 MDL 的 ByteOffset，
+    // 即正好对应 Address，不能再加页内偏移
+    context.Address = alias;
+    context.Bytes = Bytes;
+    context.Length = Length;
+    context.Success = FALSE;
+    KeIpiGenericCall(WptIsoWriteOnAllCpus, (ULONG_PTR)&context);
+
+    MmUnmapLockedPages(alias, aliasMdl);
+    IoFreeMdl(aliasMdl);
+
+    if (!context.Success)
+    {
+        InterlockedExchange(&g_IsoLastWriteStatus, STATUS_UNSUCCESSFUL);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    InterlockedExchange(&g_IsoLastWriteStatus, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+// 在指定位置写入「mov rax, Address; jmp rax」（12 字节）
+static VOID WptIsoBuildJump(
+    _Out_writes_bytes_(WPT_ISO_JUMP_SIZE) PUCHAR Code,
+    _In_ PVOID Address)
+{
+    ULONG_PTR value = (ULONG_PTR)Address;
+
+    Code[0] = 0x48;     // REX.W
+    Code[1] = 0xB8;     // mov rax, imm64
+    RtlCopyMemory(&Code[2], &value, sizeof(ULONG_PTR));
+    Code[10] = 0xFF;    // jmp rax
+    Code[11] = 0xE0;
+}
+
+// 写入不破坏任何寄存器的绝对跳转「jmp qword ptr [rip+0]; dq Address」（14 字节）。
+// trampoline 必须用它跳回原函数：不能用 mov rax/jmp rax，否则会覆盖被搬移指令
+// 计算出的 RAX（例如 win32kfull 的 mov rax, rsp），导致后续写 [rax+..] 落入只读代码页
+// 触发 0xBE ATTEMPTED_WRITE_TO_READONLY_MEMORY。
+static VOID WptIsoBuildRegisterSafeJump(
+    _Out_writes_bytes_(WPT_ISO_INDIRECT_JUMP_SIZE) PUCHAR Code,
+    _In_ PVOID Address)
+{
+    ULONG_PTR value = (ULONG_PTR)Address;
+
+    Code[0] = 0xFF;
+    Code[1] = 0x25;
+    Code[2] = 0x00;
+    Code[3] = 0x00;
+    Code[4] = 0x00;
+    Code[5] = 0x00;
+    RtlCopyMemory(&Code[6], &value, sizeof(ULONG_PTR));
+}
+
+// 安装内联挂钩：保存原 prologue 到 trampoline，再把目标开头改成跳转到 Detour。
+// 必须在 PASSIVE_LEVEL 调用；prologue 无法安全搬移时放弃安装并保持原函数不变。
+static NTSTATUS WptIsoInstallHook(
+    _Inout_ PWPT_ISO_HOOK Hook,
+    _In_ PVOID Target,
+    _In_ PVOID Detour,
+    _In_ PCSTR Name,
+    _Out_opt_ PULONG FailReason)
+{
+    UCHAR original[WPT_ISO_PATCH_SIZE];
+    UCHAR patch[WPT_ISO_PATCH_SIZE];
+    ULONG patchLength = 0;
+    PVOID memory;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    KIRQL irql;
+
+    if (FailReason != NULL)
+    {
+        *FailReason = WPT_ISO_HOOK_FAIL_STATE;
+    }
+
+    if (Hook->Installed)
+    {
+        return STATUS_SUCCESS;
+    }
+
+    if (Target == NULL || Detour == NULL)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    {
+        DbgPrint("[WPT] 软件隔离：IRQL 过高，无法挂钩 %s\n", Name);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    // 1) 读取原始字节（目标必须是已驻留的内核代码）
+    __try
+    {
+        RtlCopyMemory(original, Target, WPT_ISO_PATCH_SIZE);
+        status = STATUS_SUCCESS;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        status = GetExceptionCode();
+    }
+
+    if (!NT_SUCCESS(status))
+    {
+        if (FailReason != NULL)
+        {
+            *FailReason = WPT_ISO_HOOK_FAIL_READ;
+        }
+        DbgPrint("[WPT] 软件隔离：读取 %s 的 prologue 失败 0x%08X\n", Name, status);
+        return status;
+    }
+
+    // 2) 按指令边界确定覆盖字节数：至少 12 字节，且不能切断指令
+    while (patchLength < WPT_ISO_JUMP_SIZE)
+    {
+        ULONG length = WptIsoInstructionLength(
+            original + patchLength, WPT_ISO_PATCH_SIZE - patchLength);
+
+        if (length == 0 || patchLength + length > WPT_ISO_PATCH_SIZE)
+        {
+            if (FailReason != NULL)
+            {
+                *FailReason = WPT_ISO_HOOK_FAIL_MOVE;
+            }
+            DbgPrint("[WPT] 软件隔离：%s 的 prologue 无法安全搬移，放弃挂钩\n", Name);
+            return STATUS_NOT_SUPPORTED;
+        }
+
+        patchLength += length;
+    }
+
+    // 3) trampoline 内存（清除挂钩时保留，避免仍在执行的线程落到已释放内存）
+    if (Hook->CodeMemory != NULL)
+    {
+        memory = Hook->CodeMemory;
+        RtlZeroMemory(memory, WPT_ISO_TRAMPOLINE_SIZE);
+    }
+    else
+    {
+        memory = WptIsoAllocExecutable(WPT_ISO_TRAMPOLINE_SIZE);
+        if (memory == NULL)
+        {
+            if (FailReason != NULL)
+            {
+                *FailReason = WPT_ISO_HOOK_FAIL_ALLOC;
+            }
+            DbgPrint("[WPT] 软件隔离：为 %s 分配可执行内存失败\n", Name);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+
+    // 4) trampoline = 原 prologue + 无寄存器破坏跳回原函数 + patchLength
+    RtlCopyMemory(memory, original, patchLength);
+    WptIsoBuildRegisterSafeJump((PUCHAR)memory + patchLength, (PUCHAR)Target + patchLength);
+
+    // 5) 补丁 = 跳转到 Detour，其余用 NOP 填满覆盖区
+    WptIsoBuildJump(patch, Detour);
+    RtlFillMemory(patch + WPT_ISO_JUMP_SIZE, patchLength - WPT_ISO_JUMP_SIZE, 0x90);
+
+    // 6) 先发布 trampoline，再打补丁：补丁生效后任何调用都能拿到有效 trampoline
+    Hook->Target = Target;
+    Hook->Trampoline = memory;
+    Hook->CodeMemory = memory;
+    Hook->PatchLength = patchLength;
+    RtlCopyMemory(Hook->Original, original, patchLength);
+
+    status = WptIsoWriteCode(Target, patch, patchLength);
+    if (!NT_SUCCESS(status))
+    {
+        if (FailReason != NULL)
+        {
+            *FailReason = WPT_ISO_HOOK_FAIL_WRITE;
+        }
+        DbgPrint("[WPT] 软件隔离：写入 %s 的补丁失败 0x%08X\n", Name, status);
+        Hook->Target = NULL;
+        Hook->Trampoline = NULL;
+        Hook->PatchLength = 0;
+        return status;
+    }
+
+    KeAcquireSpinLock(&g_IsoHookLock, &irql);
+    Hook->Installed = TRUE;
+    KeReleaseSpinLock(&g_IsoHookLock, irql);
+
+    DbgPrint("[WPT] 软件隔离：已挂钩 %s（覆盖 %u 字节）\n", Name, patchLength);
+    return STATUS_SUCCESS;
+}
+
+// 卸载内联挂钩：只在当前字节仍是本驱动的补丁时还原，别人改过就保持原样
+static VOID WptIsoRemoveHook(_Inout_ PWPT_ISO_HOOK Hook, _In_ PCSTR Name)
+{
+    UCHAR current[WPT_ISO_PATCH_SIZE];
+    BOOLEAN readable = FALSE;
+    KIRQL irql;
+
+    if (Hook->Target == NULL || Hook->PatchLength == 0)
+    {
+        return;
+    }
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    {
+        DbgPrint("[WPT] 软件隔离：IRQL 过高，无法卸载 %s 的挂钩\n", Name);
+        return;
+    }
+
+    __try
+    {
+        RtlCopyMemory(current, Hook->Target, Hook->PatchLength);
+        readable = TRUE;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        readable = FALSE;
+    }
+
+    if (readable
+        && current[0] == 0x48 && current[1] == 0xB8
+        && current[10] == 0xFF && current[11] == 0xE0)
+    {
+        if (!NT_SUCCESS(WptIsoWriteCode(Hook->Target, Hook->Original, Hook->PatchLength)))
+        {
+            DbgPrint("[WPT] 软件隔离：还原 %s 的原始字节失败\n", Name);
+        }
+        else
+        {
+            DbgPrint("[WPT] 软件隔离：已卸载 %s 的挂钩\n", Name);
+        }
+    }
+    else
+    {
+        DbgPrint("[WPT] 软件隔离：%s 的补丁已被改写，跳过还原\n", Name);
+    }
+
+    KeAcquireSpinLock(&g_IsoHookLock, &irql);
+    Hook->Installed = FALSE;
+    KeReleaseSpinLock(&g_IsoHookLock, irql);
+
+    Hook->Target = NULL;
+    Hook->Trampoline = NULL;
+    Hook->PatchLength = 0;
+}
+
+// 释放 trampoline 内存（只在驱动卸载时调用，此时不会再有新的挂钩调用）
+static VOID WptIsoFreeHookMemory(_Inout_ PWPT_ISO_HOOK Hook)
+{
+    if (Hook->CodeMemory != NULL)
+    {
+        ExFreePoolWithTag(Hook->CodeMemory, WPT_ISO_HOOK_TAG);
+        Hook->CodeMemory = NULL;
+    }
+
+    Hook->Target = NULL;
+    Hook->Trampoline = NULL;
+    Hook->PatchLength = 0;
+    Hook->Installed = FALSE;
+}
+
+// ------------------------------------------------------------------
+// 执行点 2：进程遍历拦截（ntoskrnl!NtQuerySystemInformation）
+// ------------------------------------------------------------------
+
+// 只在调用者是用户态且命中规则时介入：
+//   1 -> STATUS_ACCESS_DENIED；2 -> 成功且返回长度置 0（空列表）；3 -> 规则自定义 NTSTATUS
+// 其余情况（IRQL 过高、内核内部调用、未命中）一律透传。
+static NTSTATUS NTAPI WptIsoHookNtQuerySystemInformation(
+    _In_ ULONG SystemInformationClass,
+    _Inout_opt_ PVOID SystemInformation,
+    _In_ ULONG SystemInformationLength,
+    _Out_opt_ PULONG ReturnLength)
+{
+    WPT_ISO_QUERY_SYSTEM_INFORMATION original =
+        (WPT_ISO_QUERY_SYSTEM_INFORMATION)g_IsoProcessHook.Trampoline;
+
+    if (original == NULL)
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL
+        && ExGetPreviousMode() == UserMode
+        && (SystemInformationClass == WPT_SYSTEM_PROCESS_INFORMATION_CLASS
+            || SystemInformationClass == 57UL))
+    {
+        PWPT_ISO_RULE rule = WptIsoLookupRule(PsGetCurrentProcess(), WPT_ISO_USE_PROCESS);
+
+        if (rule != NULL)
+        {
+            NTSTATUS result;
+            BOOLEAN handled = TRUE;
+
+            switch (rule->ProcessPolicy)
+            {
+            case WPT_ISO_POLICY_DENY:
+                result = STATUS_ACCESS_DENIED;
+                break;
+
+            case WPT_ISO_POLICY_EMPTY:
+                // 调用方先以空缓冲区探测所需长度时，必须返回 STATUS_INFO_LENGTH_MISMATCH：
+                // 若直接返回成功且长度为 0，部分程序（如新启动的 PowerShell）会把它当作
+                // 致命错误而直接退出（退出码 2），根本进不到脚本执行阶段。
+                if (SystemInformation == NULL || SystemInformationLength == 0)
+                {
+                    if (ReturnLength != NULL)
+                    {
+                        __try
+                        {
+                            ProbeForWrite(ReturnLength, sizeof(ULONG), sizeof(ULONG));
+                            *ReturnLength = 0x1000;
+                        }
+                        __except (EXCEPTION_EXECUTE_HANDLER)
+                        {
+                        }
+                    }
+                    result = STATUS_INFO_LENGTH_MISMATCH;
+                    break;
+                }
+                if (ReturnLength != NULL)
+                {
+                    __try
+                    {
+                        ProbeForWrite(ReturnLength, sizeof(ULONG), sizeof(ULONG));
+                        *ReturnLength = 0;
+                    }
+                    __except (EXCEPTION_EXECUTE_HANDLER)
+                    {
+                        // 输出长度不可写：仍然返回成功，调用方按 0 条处理
+                    }
+                }
+                // 仅置长度 0 不够：调用方（如 .NET Process.GetProcesses）会把未清空的
+                // 缓冲区当作一条 SYSTEM_PROCESS_INFORMATION 解析，可能读到上一次
+                // 枚举残留的旧进程列表（表现为 Get-Process 仍输出正常）。这里清空缓冲区前段。
+                {
+                    ULONG zeroLength = SystemInformationLength < 0x4000UL
+                        ? SystemInformationLength
+                        : 0x4000UL;
+                    __try
+                    {
+                        ProbeForWrite(SystemInformation, zeroLength, 1);
+                        RtlZeroMemory(SystemInformation, zeroLength);
+                    }
+                    __except (EXCEPTION_EXECUTE_HANDLER)
+                    {
+                        // 缓冲区不可写：保持返回成功且长度为 0
+                    }
+                }
+                result = STATUS_SUCCESS;
+                break;
+
+            case WPT_ISO_POLICY_STATUS:
+                result = (NTSTATUS)rule->ProcessStatus;
+                break;
+
+            default:
+                // 策略不在约定范围内：不拦截
+                result = STATUS_SUCCESS;
+                handled = FALSE;
+                break;
+            }
+
+            WptIsoReleaseRule(rule);
+
+            if (handled)
+            {
+                return result;
+            }
+        }
+    }
+
+    return original(
+        SystemInformationClass, SystemInformation, SystemInformationLength, ReturnLength);
+}
+
+// ------------------------------------------------------------------
+// 执行点 3：窗口遍历拦截（win32kbase!NtUserBuildHwndList）
+// ------------------------------------------------------------------
+
+// 把调用方的「输出窗口数」置 0：用户态指针先 ProbeForWrite，内核指针先做地址有效性检查
+static VOID WptIsoWriteZeroCount(_In_ ULONG_PTR Pointer)
+{
+    PULONG value = (PULONG)Pointer;
+
+    if (Pointer == 0)
+    {
+        return;
+    }
+
+    if (Pointer < WPT_USER_ADDRESS_LIMIT)
+    {
+        __try
+        {
+            ProbeForWrite(value, sizeof(ULONG), sizeof(ULONG));
+            *value = 0;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            // 用户缓冲区不可写：忽略，调用方会看到成功但列表为空
+        }
+    }
+    else
+    {
+        __try
+        {
+            if (MmIsAddressValid(value))
+            {
+                *value = 0;
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+    }
+}
+
+// NtUserBuildHwndList 参数顺序（与 win32k 一致）：
+//   hdesk, hwndParent, flags, idThread, children, removeImmovable, phwndFirst, pcHwndNeeded
+// 策略与进程遍历一致；输出窗口数为第 8 个参数。
+static NTSTATUS NTAPI WptIsoHookNtUserBuildHwndList(
+    _In_ ULONG_PTR Argument0,
+    _In_ ULONG_PTR Argument1,
+    _In_ ULONG_PTR Argument2,
+    _In_ ULONG_PTR Argument3,
+    _In_ ULONG_PTR Argument4,
+    _In_ ULONG_PTR Argument5,
+    _In_ ULONG_PTR Argument6,
+    _In_ ULONG_PTR Argument7)
+{
+    WPT_ISO_BUILD_HWND_LIST original =
+        (WPT_ISO_BUILD_HWND_LIST)g_IsoWindowHook.Trampoline;
+
+    if (original == NULL)
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL && ExGetPreviousMode() == UserMode)
+    {
+        PWPT_ISO_RULE rule = WptIsoLookupRule(PsGetCurrentProcess(), WPT_ISO_USE_WINDOW);
+
+        if (rule != NULL)
+        {
+            NTSTATUS result;
+            BOOLEAN handled = TRUE;
+
+            switch (rule->WindowPolicy)
+            {
+            case WPT_ISO_POLICY_DENY:
+                result = STATUS_ACCESS_DENIED;
+                break;
+
+            case WPT_ISO_POLICY_EMPTY:
+                WptIsoWriteZeroCount(Argument7);
+                result = STATUS_SUCCESS;
+                break;
+
+            case WPT_ISO_POLICY_STATUS:
+                result = (NTSTATUS)rule->WindowStatus;
+                break;
+
+            default:
+                result = STATUS_SUCCESS;
+                handled = FALSE;
+                break;
+            }
+
+            WptIsoReleaseRule(rule);
+
+            if (handled)
+            {
+                return result;
+            }
+        }
+    }
+
+    return original(
+        Argument0, Argument1, Argument2, Argument3,
+        Argument4, Argument5, Argument6, Argument7);
+}
+
+// ------------------------------------------------------------------
+// 挂钩安装策略
+// ------------------------------------------------------------------
+
+static VOID WptIsoInstallProcessHook(VOID)
+{
+    NTSTATUS status;
+    PVOID target;
+    UNICODE_STRING routineName;
+    ULONG failReason = WPT_ISO_HOOK_FAIL_STATE;
+
+    RtlInitUnicodeString(&routineName, L"NtQuerySystemInformation");
+    target = MmGetSystemRoutineAddress(&routineName);
+    if (target == NULL)
+    {
+        InterlockedExchange(&g_IsoProcessHookState, WPT_ISO_HOOK_FAIL_TARGET);
+        DbgPrint("[WPT] 软件隔离：未找到 NtQuerySystemInformation，进程遍历拦截不可用\n");
+        return;
+    }
+
+    status = WptIsoInstallHook(
+        &g_IsoProcessHook, target, (PVOID)WptIsoHookNtQuerySystemInformation,
+        "NtQuerySystemInformation", &failReason);
+    if (!NT_SUCCESS(status))
+    {
+        InterlockedExchange(&g_IsoProcessHookState, (LONG)failReason);
+        DbgPrint("[WPT] 软件隔离：挂钩 NtQuerySystemInformation 失败 0x%08X（原因 %u）\n",
+            status, failReason);
+        return;
+    }
+
+    InterlockedExchange(&g_IsoProcessHookState, WPT_ISO_HOOK_INSTALLED);
+    DbgPrint("[WPT] 软件隔离：进程枚举挂钩已安装（目标 %p）\n", target);
+}
+
+// 在模块导出表里按名字取函数地址；只接受落在映像范围内的结果（转发导出直接放弃）
+static PVOID WptIsoFindExportAddress(
+    _In_ PVOID Base,
+    _In_ ULONG Size,
+    _In_ const char* FunctionName)
+{
+    PIMAGE_DOS_HEADER dos;
+    PIMAGE_NT_HEADERS nt;
+    PIMAGE_EXPORT_DIRECTORY directory;
+    PULONG names;
+    PULONG functions;
+    PUSHORT ordinals;
+    ULONG exportRva;
+    ULONG index;
+
+    if (Base == NULL || Size < sizeof(IMAGE_DOS_HEADER))
+    {
+        return NULL;
+    }
+
+    dos = (PIMAGE_DOS_HEADER)Base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0)
+    {
+        return NULL;
+    }
+
+    if (!WptRangeInImage(Base, Size, (PUCHAR)Base + dos->e_lfanew, sizeof(IMAGE_NT_HEADERS)))
+    {
+        return NULL;
+    }
+
+    nt = (PIMAGE_NT_HEADERS)((PUCHAR)Base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+    {
+        return NULL;
+    }
+
+    exportRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    if (exportRva == 0
+        || !WptRangeInImage(Base, Size, (PUCHAR)Base + exportRva, sizeof(IMAGE_EXPORT_DIRECTORY)))
+    {
+        return NULL;
+    }
+
+    directory = (PIMAGE_EXPORT_DIRECTORY)((PUCHAR)Base + exportRva);
+    if (directory->NumberOfNames == 0
+        || directory->NumberOfNames > 0x10000
+        || directory->AddressOfNames == 0
+        || directory->AddressOfFunctions == 0
+        || directory->AddressOfNameOrdinals == 0)
+    {
+        return NULL;
+    }
+
+    if (!WptRangeInImage(
+            Base, Size, (PUCHAR)Base + directory->AddressOfNames,
+            directory->NumberOfNames * sizeof(ULONG))
+        || !WptRangeInImage(
+            Base, Size, (PUCHAR)Base + directory->AddressOfNameOrdinals,
+            directory->NumberOfNames * sizeof(USHORT))
+        || !WptRangeInImage(
+            Base, Size, (PUCHAR)Base + directory->AddressOfFunctions,
+            directory->NumberOfFunctions * sizeof(ULONG)))
+    {
+        return NULL;
+    }
+
+    names = (PULONG)((PUCHAR)Base + directory->AddressOfNames);
+    functions = (PULONG)((PUCHAR)Base + directory->AddressOfFunctions);
+    ordinals = (PUSHORT)((PUCHAR)Base + directory->AddressOfNameOrdinals);
+
+    for (index = 0; index < directory->NumberOfNames; index++)
+    {
+        PUCHAR name = (PUCHAR)Base + names[index];
+
+        if (!WptRangeInImage(Base, Size, name, sizeof(USHORT)))
+        {
+            continue;
+        }
+
+        if (!WptAsciiNameEquals((const char*)name, FunctionName))
+        {
+            continue;
+        }
+
+        if (ordinals[index] < directory->NumberOfFunctions)
+        {
+            PVOID address = (PUCHAR)Base + functions[ordinals[index]];
+
+            // 转发导出的地址指向导出表字符串，不在映像内，直接放弃
+            if (WptRangeInImage(Base, Size, address, 1))
+            {
+                return address;
+            }
+        }
+
+        return NULL;
+    }
+
+    return NULL;
+}
+
+// 解析 win32k 的 NtUserBuildHwndList：先查模块导出表，再退回 win32kfull 的导入表。
+// 全都拿不到就返回 NULL（不猜测地址）。
+static PVOID WptIsoResolveBuildHwndList(VOID)
+{
+    static const WCHAR* modules[] = { L"win32kbase.sys", L"win32kfull.sys" };
+    ULONG index;
+
+    for (index = 0; index < RTL_NUMBER_OF(modules); index++)
+    {
+        PVOID moduleBase;
+        ULONG moduleSize = 0;
+        PVOID* slot;
+
+        moduleBase = WptFindKernelModule(modules[index], &moduleSize);
+        if (moduleBase == NULL || moduleSize == 0)
+        {
+            continue;
+        }
+
+        {
+            PVOID target = WptIsoFindExportAddress(moduleBase, moduleSize, "NtUserBuildHwndList");
+            if (target != NULL)
+            {
+                return target;
+            }
+        }
+
+        // 导入槽里是系统加载时写好的真实地址
+        slot = WptFindImportSlot(moduleBase, moduleSize, "NtUserBuildHwndList");
+        if (slot != NULL
+            && WptRangeInImage(moduleBase, moduleSize, slot, sizeof(PVOID))
+            && (ULONG_PTR)*slot >= WPT_KERNEL_ADDRESS_MIN)
+        {
+            return *slot;
+        }
+    }
+
+    return NULL;
+}
+
+static VOID WptIsoInstallWindowHook(VOID)
+{
+    NTSTATUS status;
+    PVOID target;
+    ULONG failReason = WPT_ISO_HOOK_FAIL_STATE;
+
+    target = WptIsoResolveBuildHwndList();
+    if (target == NULL)
+    {
+        InterlockedExchange(&g_IsoWindowHookState, WPT_ISO_HOOK_FAIL_TARGET);
+        DbgPrint("[WPT] 软件隔离：窗口枚举挂钩安装失败：未找到 NtUserBuildHwndList\n");
+        return;
+    }
+
+    status = WptIsoInstallHook(
+        &g_IsoWindowHook, target, (PVOID)WptIsoHookNtUserBuildHwndList,
+        "NtUserBuildHwndList", &failReason);
+    if (!NT_SUCCESS(status))
+    {
+        InterlockedExchange(&g_IsoWindowHookState, (LONG)failReason);
+        DbgPrint("[WPT] 软件隔离：窗口枚举挂钩安装失败：挂钩 NtUserBuildHwndList 失败 0x%08X（原因 %u）\n",
+            status, failReason);
+        return;
+    }
+
+    InterlockedExchange(&g_IsoWindowHookState, WPT_ISO_HOOK_INSTALLED);
+    DbgPrint("[WPT] 软件隔离：窗口枚举挂钩已安装（目标 %p）\n", target);
+}
+
+// 按规则表当前状态安装 / 卸载挂钩。
+// 只在存在对应策略非 0 的规则时安装；规则清空后立即卸载（不影响系统原有行为）。
+static VOID WptIsoUpdateHooks(VOID)
+{
+    BOOLEAN installProcess;
+    BOOLEAN installWindow;
+    BOOLEAN removeProcess;
+    BOOLEAN removeWindow;
+    KIRQL irql;
+
+    if (!g_IsoInitialized)
+    {
+        return;
+    }
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    {
+        DbgPrint("[WPT] 软件隔离：IRQL 过高，跳过挂钩维护\n");
+        return;
+    }
+
+    KeAcquireSpinLock(&g_IsoHookLock, &irql);
+    installProcess = (WptIsoRuleCountFor(WPT_ISO_USE_PROCESS) > 0)
+        && !g_IsoProcessHook.Installed;
+    installWindow = (WptIsoRuleCountFor(WPT_ISO_USE_WINDOW) > 0)
+        && !g_IsoWindowHook.Installed;
+    removeProcess = (WptIsoRuleCountFor(WPT_ISO_USE_PROCESS) == 0)
+        && g_IsoProcessHook.Installed;
+    removeWindow = (WptIsoRuleCountFor(WPT_ISO_USE_WINDOW) == 0)
+        && g_IsoWindowHook.Installed;
+    KeReleaseSpinLock(&g_IsoHookLock, irql);
+
+    if (installProcess)
+    {
+        WptIsoInstallProcessHook();
+    }
+
+    if (installWindow)
+    {
+        WptIsoInstallWindowHook();
+    }
+
+    if (removeProcess)
+    {
+        WptIsoRemoveHook(&g_IsoProcessHook, "NtQuerySystemInformation");
+        DbgPrint("[WPT] 软件隔离：规则清空，已还原进程枚举挂钩\n");
+    }
+
+    if (removeWindow)
+    {
+        WptIsoRemoveHook(&g_IsoWindowHook, "NtUserBuildHwndList");
+        DbgPrint("[WPT] 软件隔离：规则清空，已还原窗口枚举挂钩\n");
+    }
+
+    // 没有对应规则时状态回到「无需安装」（含此前安装失败、规则又被删掉的情况）
+    if (WptIsoRuleCountFor(WPT_ISO_USE_PROCESS) == 0)
+    {
+        InterlockedExchange(&g_IsoProcessHookState, WPT_ISO_HOOK_IDLE);
+    }
+
+    if (WptIsoRuleCountFor(WPT_ISO_USE_WINDOW) == 0)
+    {
+        InterlockedExchange(&g_IsoWindowHookState, WPT_ISO_HOOK_IDLE);
+    }
+}
+
+// 卸载：清空规则、卸载两个挂钩、释放 trampoline 内存
+static VOID WptIsoCleanup(VOID)
+{
+    if (!g_IsoInitialized)
+    {
+        return;
+    }
+
+    // 先停止安装新挂钩，再清空规则（清空本身会尝试卸载）
+    g_IsoInitialized = FALSE;
+
+    WptIsoClearRules();
+
+    WptIsoRemoveHook(&g_IsoProcessHook, "NtQuerySystemInformation");
+    WptIsoRemoveHook(&g_IsoWindowHook, "NtUserBuildHwndList");
+
+    WptIsoFreeHookMemory(&g_IsoProcessHook);
+    WptIsoFreeHookMemory(&g_IsoWindowHook);
+}
+
+// ------------------------------------------------------------------
 // 设备与 IOCTL
 // ------------------------------------------------------------------
 
@@ -6602,6 +9587,79 @@ NTSTATUS WptDispatchDeviceControl(
         break;
     }
 
+    case IOCTL_WPT_ISO_CLEAR:
+    {
+        // 清空所有规则：无论输出缓冲区是否够大都要清空，IOCTL 本身恒为成功
+        WptIsoClearRules();
+
+        if (buffer != NULL && OutputBufferLength >= sizeof(WPT_RESULT))
+        {
+            ((PWPT_RESULT)buffer)->Status = STATUS_SUCCESS;
+            information = sizeof(WPT_RESULT);
+        }
+
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_WPT_ISO_ADD:
+    {
+        PWPT_RESULT output = (PWPT_RESULT)buffer;
+        NTSTATUS addStatus;
+
+        if (buffer == NULL || OutputBufferLength < sizeof(WPT_RESULT))
+        {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        // 输入为 WPT_ISO_ADD_REQUEST + 映像路径 + 若干路径条目（同在一个缓冲区）
+        addStatus = WptIsoAddRule(buffer, InputBufferLength);
+        output->Status = addStatus;
+        information = sizeof(WPT_RESULT);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_WPT_ISO_QUERY:
+    {
+        // 输出布局与 R3 约定一致：4 字节状态 + 4 字节规则数
+        PULONG values = (PULONG)buffer;
+
+        if (buffer == NULL || OutputBufferLength < 2 * sizeof(ULONG))
+        {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        values[0] = STATUS_SUCCESS;
+        values[1] = WptIsoQueryCount();
+        information = 2 * sizeof(ULONG);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_WPT_ISO_STATUS:
+    {
+        // 输出布局与 R3 约定一致：状态 + 进程挂钩状态 + 窗口挂钩状态 + 规则数 + 最近写入结果
+        PULONG values = (PULONG)buffer;
+
+        if (buffer == NULL || OutputBufferLength < 5 * sizeof(ULONG))
+        {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        values[0] = STATUS_SUCCESS;
+        values[1] = (ULONG)InterlockedCompareExchange(&g_IsoProcessHookState, 0, 0);
+        values[2] = (ULONG)InterlockedCompareExchange(&g_IsoWindowHookState, 0, 0);
+        values[3] = WptIsoQueryCount();
+        values[4] = (ULONG)InterlockedCompareExchange(&g_IsoLastWriteStatus, 0, 0);
+        information = 5 * sizeof(ULONG);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
     default:
         // 未定义的 IOCTL：不执行任何操作
         status = STATUS_INVALID_DEVICE_REQUEST;
@@ -6751,6 +9809,20 @@ NTSTATUS DriverEntry(
     g_RwAlertHead = 0;
     g_RwAlertTail = 0;
     g_RwAlertCount = 0;
+
+    // 软件隔离：规则表锁、挂钩状态锁与规则链表
+    KeInitializeSpinLock(&g_IsoLock);
+    KeInitializeSpinLock(&g_IsoHookLock);
+    InitializeListHead(&g_IsoRuleList);
+    g_IsoRuleCount = 0;
+    g_IsoDiskRules = 0;
+    g_IsoProcessRules = 0;
+    g_IsoWindowRules = 0;
+    g_IsoInitialized = TRUE;
+    RtlZeroMemory(&g_IsoProcessHook, sizeof(g_IsoProcessHook));
+    RtlZeroMemory(&g_IsoWindowHook, sizeof(g_IsoWindowHook));
+    g_IsoProcessHookState = WPT_ISO_HOOK_IDLE;
+    g_IsoWindowHookState = WPT_ISO_HOOK_IDLE;
 
     // 4) 创建设备、符号链接并注册卸载例程
     status = WptCreateDevice(DriverObject);

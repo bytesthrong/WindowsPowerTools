@@ -18,20 +18,30 @@ namespace WindowsPowerTools.Pages
         private const uint UiAccessBand = 2;
 
         private readonly uint _processId;
+        private readonly bool _secureDesktop;
         private bool _resolved;
 
-        /// <summary>用户完成选择：true = 拦截，false = 放行。</summary>
-        public event Action<bool>? Resolved;
+        /// <summary>用户完成选择：放行 / 拦截 / 阻止并隔离。</summary>
+        public event Action<RansomwareAction>? Resolved;
 
         public RansomwareAlertWindow(uint processId)
+            : this(processId, secureDesktop: false)
+        {
+        }
+
+        private RansomwareAlertWindow(uint processId, bool secureDesktop)
         {
             InitializeComponent();
 
             _processId = processId;
+            _secureDesktop = secureDesktop;
 
             ApplyLanguage();
             ConfigureWindow();
-            LoadProcessDetails();
+
+            // 先放一个 PID 占位，进程名/发布者/路径随后异步填入，避免出现空白行
+            ProcessNameText.Text = $"PID {_processId}";
+            LoadProcessDetailsAsync();
 
             Activated += (_, _) =>
             {
@@ -41,6 +51,69 @@ namespace WindowsPowerTools.Pages
             };
         }
 
+        /// <summary>
+        /// 安全桌面模式：本进程只显示告警窗口，用户选择后以退出码告知宿主
+        /// （0 = 放行，1 = 拦截）。
+        /// </summary>
+        internal static void RunStandalone(uint processId)
+        {
+            var window = new RansomwareAlertWindow(processId, secureDesktop: true);
+            window.Resolved += action =>
+            {
+                // 兜底：即使宿主进程已经不在了，也要先把自己所在桌面切回 Default
+                SecureDesktopAlertHost.EnsureDefaultDesktop();
+                Environment.Exit(action switch
+                {
+                    RansomwareAction.Block => SecureDesktopAlertHost.BlockExitCode,
+                    RansomwareAction.BlockAndQuarantine => SecureDesktopAlertHost.QuarantineExitCode,
+                    _ => 0,
+                });
+            };
+            window.Closed += (_, _) =>
+            {
+                SecureDesktopAlertHost.EnsureDefaultDesktop();
+                Environment.Exit(0);
+            };
+            window.Activate();
+            SecureDesktopAlertHost.HelperLog("窗口已 Activate，等待首帧布局");
+
+            // 首帧布局完成后通知宿主：可以切换桌面了，避免用户盯着空桌面等启动
+            if (window.Content is FrameworkElement root)
+            {
+                root.Loaded += (_, _) =>
+                {
+                    SecureDesktopAlertHost.HelperLog(
+                        $"根元素 Loaded，尺寸 {root.ActualWidth}x{root.ActualHeight}");
+                    window.DispatcherQueue.TryEnqueue(SecureDesktopAlertHost.SignalReady);
+
+                    // 窗口建在非活动桌面上时 WinUI 不会出帧，桌面切过来之后要重新激活并强制布局
+                    _ = System.Threading.Tasks.Task.Run(() =>
+                    {
+                        bool switched = SecureDesktopAlertHost.WaitSwitched(10_000);
+                        SecureDesktopAlertHost.HelperLog($"等待桌面切换：{switched}");
+                        if (!switched)
+                        {
+                            return;
+                        }
+
+                        window.DispatcherQueue.TryEnqueue(() =>
+                        {
+                            window.Activate();
+                            root.InvalidateMeasure();
+                            root.UpdateLayout();
+                            window.AppWindow?.Show();
+                            SecureDesktopAlertHost.HelperLog(
+                                $"切换后重绘完成，尺寸 {root.ActualWidth}x{root.ActualHeight}");
+                        });
+                    });
+                };
+            }
+            else
+            {
+                SecureDesktopAlertHost.HelperLog("根元素不是 FrameworkElement，无法跟踪布局");
+            }
+        }
+
         private void ApplyLanguage()
         {
             Title = Localization.T("RansomwareTitle");
@@ -48,7 +121,9 @@ namespace WindowsPowerTools.Pages
             SuspectText.Text = Localization.T("RansomwareSuspect");
             AllowButton.Content = Localization.T("RansomwareAllow");
             BlockButton.Content = Localization.T("RansomwareBlock");
-            HintText.Text = Localization.T("RansomwareHint");
+            QuarantineButton.Content = Localization.T("RansomwareQuarantine");
+            HintText.Text = Localization.T(
+                _secureDesktop ? "RansomwareSecureDesktopHint" : "RansomwareHint");
             ToolTipService.SetToolTip(CopyButton, Localization.T("RansomwareCopyPath"));
         }
 
@@ -117,45 +192,59 @@ namespace WindowsPowerTools.Pages
             }
         }
 
-        private void LoadProcessDetails()
+        /// <summary>
+        /// 进程信息放到后台读取：发布者校验（Authenticode）可能耗时几百毫秒，
+        /// 放在构造函数里会拖慢窗口出现。
+        /// </summary>
+        private void LoadProcessDetailsAsync()
         {
-            string name = _processId.ToString();
-            string publisher = string.Empty;
-            string path = string.Empty;
-
-            try
+            uint processId = _processId;
+            _ = System.Threading.Tasks.Task.Run(() =>
             {
-                using (var process = System.Diagnostics.Process.GetProcessById((int)_processId))
+                string name = processId.ToString();
+                string publisher = string.Empty;
+                string path = string.Empty;
+
+                try
                 {
+                    using var process = System.Diagnostics.Process.GetProcessById((int)processId);
                     name = process.ProcessName;
                 }
-            }
-            catch
-            {
-                // 进程可能已退出或权限不足
-            }
+                catch
+                {
+                    // 进程可能已退出或权限不足
+                }
 
-            try
-            {
-                ProcessSnapshot snapshot = ProcessInfoService.ReadSnapshot(_processId);
-                publisher = snapshot.Publisher;
-                path = snapshot.ExecutablePath;
-            }
-            catch
-            {
-                // 读取发布者 / 路径失败时保留空值
-            }
+                try
+                {
+                    ProcessSnapshot snapshot = ProcessInfoService.ReadSnapshot(processId);
+                    publisher = snapshot.Publisher;
+                    path = snapshot.ExecutablePath;
+                }
+                catch
+                {
+                    // 读取发布者 / 路径失败时保留空值
+                }
 
-            ProcessNameText.Text = $"{name}  (PID {_processId})";
-            PublisherText.Text = string.IsNullOrEmpty(publisher)
-                ? Localization.T("RansomwareUnknownPublisher")
-                : publisher;
-            PathBox.Text = path;
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    ProcessNameText.Text = $"{name}  (PID {processId})";
+                    PublisherText.Text = string.IsNullOrEmpty(publisher)
+                        ? Localization.T("RansomwareUnknownPublisher")
+                        : publisher;
+                    PathBox.Text = path;
+                });
+            });
         }
 
-        private void AllowButton_Click(object sender, RoutedEventArgs e) => Finish(block: false);
+        private void AllowButton_Click(object sender, RoutedEventArgs e) =>
+            Finish(RansomwareAction.Allow);
 
-        private void BlockButton_Click(object sender, RoutedEventArgs e) => Finish(block: true);
+        private void BlockButton_Click(object sender, RoutedEventArgs e) =>
+            Finish(RansomwareAction.Block);
+
+        private void QuarantineButton_Click(object sender, RoutedEventArgs e) =>
+            Finish(RansomwareAction.BlockAndQuarantine);
 
         private void CopyButton_Click(object sender, RoutedEventArgs e)
         {
@@ -171,7 +260,7 @@ namespace WindowsPowerTools.Pages
             }
         }
 
-        private void Finish(bool block)
+        private void Finish(RansomwareAction action)
         {
             if (_resolved)
             {
@@ -179,7 +268,7 @@ namespace WindowsPowerTools.Pages
             }
 
             _resolved = true;
-            Resolved?.Invoke(block);
+            Resolved?.Invoke(action);
             Close();
         }
     }

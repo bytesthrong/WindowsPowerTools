@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Page
     x:Class="WindowsPowerTools.Pages.AiPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -479,7 +479,7 @@
         </Grid>
 
         <!-- 对话区：原生控件渲染 Markdown 与 LaTeX（不使用 WebView） -->
-        <Grid Grid.Row="1">
+        <Grid x:Name="ChatHost" Grid.Row="1">
             <Border
                 Tag="aiqa"
                 RightTapped="FeatureCard_RightTapped"
@@ -517,6 +517,117 @@
                 CornerRadius="17"
                 Visibility="Collapsed">
                 <FontIcon FontSize="12" Glyph="&#xE74B;" />
+            </Button>
+
+            <!-- 计划浮窗：贴在对话区右侧，可拖动左边缘调整宽度、可收起为右上角小按钮 -->
+            <Border
+                x:Name="PlanPanel"
+                Width="280"
+                Margin="0,10,10,10"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Stretch"
+                CornerRadius="12"
+                Background="{ThemeResource SolidBackgroundFillColorTertiaryBrush}"
+                BorderThickness="1"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                Visibility="Collapsed">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="16" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- 左边缘拖拽把手：左右拖动改变计划浮窗占对话区的宽度比例 -->
+                    <Border
+                        x:Name="PlanResizeGrip"
+                        Grid.Column="0"
+                        Background="Transparent"
+                        PointerPressed="PlanResizeGrip_PointerPressed"
+                        PointerMoved="PlanResizeGrip_PointerMoved"
+                        PointerReleased="PlanResizeGrip_PointerReleased"
+                        PointerCaptureLost="PlanResizeGrip_PointerCaptureLost">
+                        <FontIcon
+                            Glyph="&#xE784;"
+                            FontSize="10"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Opacity="0.45" />
+                    </Border>
+
+                    <Grid Grid.Column="1" Margin="0,10,12,10" RowSpacing="8">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+
+                        <Grid ColumnSpacing="4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+
+                            <FontIcon
+                                Grid.Column="0"
+                                Glyph="&#xE8FD;"
+                                FontSize="14"
+                                VerticalAlignment="Center" />
+                            <TextBlock
+                                x:Name="PlanTitleText"
+                                Grid.Column="1"
+                                FontWeight="SemiBold"
+                                VerticalAlignment="Center" />
+                            <TextBlock
+                                x:Name="PlanProgressText"
+                                Grid.Column="2"
+                                FontSize="11"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                VerticalAlignment="Center"
+                                Margin="0,0,4,0" />
+                            <Button
+                                x:Name="PlanCollapseButton"
+                                Grid.Column="3"
+                                Width="24"
+                                Height="24"
+                                MinWidth="0"
+                                MinHeight="0"
+                                Padding="0"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                Click="PlanCollapseButton_Click">
+                                <FontIcon Glyph="&#xE76B;" FontSize="10" />
+                            </Button>
+                        </Grid>
+
+                        <ScrollViewer
+                            Grid.Row="1"
+                            HorizontalScrollBarVisibility="Disabled"
+                            HorizontalScrollMode="Disabled"
+                            VerticalScrollBarVisibility="Auto">
+                            <StackPanel x:Name="PlanItemsPanel" Spacing="10" Margin="0,2,2,0" />
+                        </ScrollViewer>
+                    </Grid>
+                </Grid>
+            </Border>
+
+            <!-- 计划浮窗收起后留在右上角的展开按钮 -->
+            <Button
+                x:Name="PlanExpandButton"
+                Margin="0,10,10,0"
+                Padding="10,6"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Top"
+                CornerRadius="10"
+                Background="{ThemeResource SolidBackgroundFillColorTertiaryBrush}"
+                BorderThickness="1"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                Click="PlanExpandButton_Click"
+                Visibility="Collapsed">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <FontIcon Glyph="&#xE8FD;" FontSize="13" VerticalAlignment="Center" />
+                    <TextBlock x:Name="PlanExpandText" FontSize="12" VerticalAlignment="Center" />
+                </StackPanel>
             </Button>
         </Grid>
 

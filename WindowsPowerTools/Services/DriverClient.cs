@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿using System;
+﻿using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -92,6 +92,10 @@ namespace WindowsPowerTools.Services
         private const uint IoctlRansomwarePoll = 0x00222094; // 0x825
         private const uint IoctlRansomwareRelease = 0x00222098; // 0x826
         private const uint IoctlScanMemory = 0x0022209C; // 0x827
+        private const uint IoctlIsolationClear = 0x002220A8; // 0x82A
+        private const uint IoctlIsolationAdd = 0x002220AC;   // 0x82B
+        private const uint IoctlIsolationQuery = 0x002220B0; // 0x82C
+        private const uint IoctlIsolationStatus = 0x002220B4; // 0x82D
 
         // 与驱动 WPT_MEMORY_MAX_LENGTH 一致：单次读写最多 64KB
         internal const int MaxMemoryLength = 0x10000;
@@ -1163,11 +1167,14 @@ namespace WindowsPowerTools.Services
                 return DriverCallState.Failed;
             }
 
-            // WPT_FILE_PATH_REQUEST：4 字节 PathChars + 以 '\0' 结尾的路径
+            // WPT_FILE_PATH_REQUEST：4 字节 PathChars + 4 字节 Permissions + 以 '\0' 结尾的路径
+            // 驱动按 FIELD_OFFSET(WPT_FILE_PATH_REQUEST, Path) = 8 校验长度，少写 Permissions 会返回 0xC0000023
             byte[] pathBytes = Encoding.Unicode.GetBytes(ntPath + "\0");
-            byte[] input = new byte[4 + pathBytes.Length];
+            byte[] input = new byte[8 + pathBytes.Length];
             BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(0, 4), (uint)ntPath.Length);
-            pathBytes.CopyTo(input, 4);
+            // 这三个 IOCTL 不使用权限位，固定填 0
+            BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(4, 4), 0);
+            pathBytes.CopyTo(input, 8);
 
             return SendSimple(ioctl, input, out status);
         }
@@ -1187,22 +1194,8 @@ namespace WindowsPowerTools.Services
         }
 
         /// <summary>登记一个诱饵文件（NT 设备路径）。</summary>
-        public static DriverCallState AddRansomwareBait(string ntPath, out int status)
-        {
-            if (string.IsNullOrEmpty(ntPath))
-            {
-                status = 87; // ERROR_INVALID_PARAMETER
-                return DriverCallState.Failed;
-            }
-
-            // 与驱动 WPT_FILE_PATH_REQUEST 一致：PathChars(4) 后直接跟以 '\0' 结尾的路径
-            byte[] pathBytes = Encoding.Unicode.GetBytes(ntPath + "\0");
-            byte[] input = new byte[4 + pathBytes.Length];
-            BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(0, 4), (uint)ntPath.Length);
-            pathBytes.CopyTo(input, 4);
-
-            return SendSimple(IoctlRansomwareAddBait, input, out status);
-        }
+        public static DriverCallState AddRansomwareBait(string ntPath, out int status) =>
+            SendPathIoctl(IoctlRansomwareAddBait, ntPath, out status);
 
         /// <summary>清空所有已登记的诱饵文件与事件统计。</summary>
         public static DriverCallState ClearRansomwareBaits(out int status) =>
@@ -1261,6 +1254,198 @@ namespace WindowsPowerTools.Services
             BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(0, 4), processId);
             BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(4, 4), 0u);
             return SendSimple(IoctlRansomwareRelease, input, out status);
+        }
+
+        // ------------------------------------------------------------------
+        // 软件隔离（0x82A 清空 / 0x82B 添加 / 0x82C 查询）
+        // ------------------------------------------------------------------
+
+        /// <summary>清空驱动内的全部隔离规则。</summary>
+        public static DriverCallState IsolationClear(out int status)
+        {
+            Trace("软件隔离：清空规则");
+            return SendIsolation(IoctlIsolationClear, Array.Empty<byte>(), out status, out _);
+        }
+
+        /// <summary>
+        /// 下发一条隔离规则。imageNtPath 与 pathEntries 中的路径均为 NT 设备路径；
+        /// 请求体 = 8 个 ULONG 头（映像长度 / 范围 / 磁盘模式 / 窗口策略 / 窗口状态 /
+        /// 进程策略 / 进程状态 / 条目数）+ 映像路径 + 每个条目
+        /// （ULONG 长度 + ULONG 权限位 + 路径），所有路径均以 '\0' 结尾。
+        /// </summary>
+        public static DriverCallState IsolationAdd(
+            string imageNtPath,
+            uint scope,
+            uint diskMode,
+            uint windowPolicy,
+            int windowStatus,
+            uint processPolicy,
+            int processStatus,
+            IReadOnlyList<(string NtPath, uint Permissions)> pathEntries,
+            out int status)
+        {
+            status = 0;
+
+            if (string.IsNullOrEmpty(imageNtPath))
+            {
+                status = unchecked((int)0xC000000D); // STATUS_INVALID_PARAMETER
+                return DriverCallState.Failed;
+            }
+
+            var entries = new List<(string NtPath, uint Permissions)>();
+            if (pathEntries is not null)
+            {
+                foreach ((string ntPath, uint permissions) in pathEntries)
+                {
+                    if (!string.IsNullOrEmpty(ntPath))
+                    {
+                        entries.Add((ntPath, permissions));
+                    }
+                }
+            }
+
+            Trace($"软件隔离：添加规则 {imageNtPath}（范围 {scope}，磁盘 {diskMode}，条目 {entries.Count}）");
+
+            byte[] imageBytes = Encoding.Unicode.GetBytes(imageNtPath + "\0");
+            int size = 32 + imageBytes.Length;
+            foreach (var entry in entries)
+            {
+                // 每个条目：4 字节长度 + 4 字节权限位 + 路径（含结尾 '\0'）
+                size += 8 + Encoding.Unicode.GetByteCount(entry.NtPath + "\0");
+            }
+
+            byte[] input = new byte[size];
+            BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(0, 4), (uint)imageNtPath.Length);
+            BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(4, 4), scope);
+            BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(8, 4), diskMode);
+            BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(12, 4), windowPolicy);
+            BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(16, 4), unchecked((uint)windowStatus));
+            BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(20, 4), processPolicy);
+            BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(24, 4), unchecked((uint)processStatus));
+            BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(28, 4), (uint)entries.Count);
+
+            int offset = 32;
+            imageBytes.CopyTo(input, offset);
+            offset += imageBytes.Length;
+
+            foreach ((string ntPath, uint permissions) in entries)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(offset, 4), (uint)ntPath.Length);
+                BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(offset + 4, 4), permissions);
+                offset += 8;
+                offset += Encoding.Unicode.GetBytes(ntPath + "\0", 0, ntPath.Length + 1, input, offset);
+            }
+
+            return SendIsolation(IoctlIsolationAdd, input, out status, out _);
+        }
+
+        /// <summary>查询驱动当前生效的隔离规则数量。</summary>
+        public static DriverCallState IsolationQuery(out uint count, out int status)
+        {
+            DriverCallState state = SendIsolation(
+                IoctlIsolationQuery, Array.Empty<byte>(), out status, out uint value);
+            count = value;
+            return state;
+        }
+
+        /// <summary>
+        /// 查询两个内核挂钩的状态、当前规则数与最近一次写入内核代码的结果。
+        /// 输出布局：状态 + 进程挂钩 + 窗口挂钩 + 规则数 + 最近写入状态（各 4 字节）。
+        /// </summary>
+        public static DriverCallState IsolationStatus(
+            out uint processHook,
+            out uint windowHook,
+            out uint ruleCount,
+            out int writeStatus,
+            out int status)
+        {
+            processHook = 0;
+            windowHook = 0;
+            ruleCount = 0;
+            writeStatus = 0;
+            status = 0;
+
+            nint device = CreateFileW(
+                DevicePath, GenericRead | GenericWrite, FileShareReadWrite, 0, OpenExisting, 0, 0);
+            if (device == 0 || device == -1)
+            {
+                status = Marshal.GetLastWin32Error();
+                return DriverCallState.NotLoaded;
+            }
+
+            try
+            {
+                byte[] output = new byte[20];
+                if (!DeviceIoControl(
+                        device,
+                        IoctlIsolationStatus,
+                        Array.Empty<byte>(),
+                        0,
+                        output,
+                        (uint)output.Length,
+                        out _,
+                        0))
+                {
+                    status = Marshal.GetLastWin32Error();
+                    return DriverCallState.Failed;
+                }
+
+                status = BinaryPrimitives.ReadInt32LittleEndian(output.AsSpan(0, 4));
+                processHook = BinaryPrimitives.ReadUInt32LittleEndian(output.AsSpan(4, 4));
+                windowHook = BinaryPrimitives.ReadUInt32LittleEndian(output.AsSpan(8, 4));
+                ruleCount = BinaryPrimitives.ReadUInt32LittleEndian(output.AsSpan(12, 4));
+                writeStatus = BinaryPrimitives.ReadInt32LittleEndian(output.AsSpan(16, 4));
+                return status >= 0 ? DriverCallState.Success : DriverCallState.Failed;
+            }
+            finally
+            {
+                CloseHandle(device);
+            }
+        }
+
+        /// <summary>
+        /// 软件隔离类 IOCTL 共用下发路径：响应为 4 字节状态 + 4 字节附加值（如规则数）。
+        /// 输出缓冲固定 8 字节，驱动只写状态时也能安全读取。
+        /// </summary>
+        private static DriverCallState SendIsolation(
+            uint ioctl, byte[] input, out int status, out uint value)
+        {
+            status = 0;
+            value = 0;
+
+            nint device = CreateFileW(
+                DevicePath, GenericRead | GenericWrite, FileShareReadWrite, 0, OpenExisting, 0, 0);
+            if (device == 0 || device == -1)
+            {
+                status = Marshal.GetLastWin32Error();
+                return DriverCallState.NotLoaded;
+            }
+
+            try
+            {
+                byte[] output = new byte[8];
+                if (!DeviceIoControl(
+                        device,
+                        ioctl,
+                        input,
+                        (uint)input.Length,
+                        output,
+                        (uint)output.Length,
+                        out _,
+                        0))
+                {
+                    status = Marshal.GetLastWin32Error();
+                    return DriverCallState.Failed;
+                }
+
+                status = BinaryPrimitives.ReadInt32LittleEndian(output.AsSpan(0, 4));
+                value = BinaryPrimitives.ReadUInt32LittleEndian(output.AsSpan(4, 4));
+                return status >= 0 ? DriverCallState.Success : DriverCallState.Failed;
+            }
+            finally
+            {
+                CloseHandle(device);
+            }
         }
 
         private static DriverCallState SendSimple(uint ioctl, byte[] input, out int status)

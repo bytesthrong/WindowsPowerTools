@@ -88,6 +88,12 @@
                         Click="AllowButton_Click" />
 
                     <Button
+                        x:Name="QuarantineButton"
+                        MinWidth="118"
+                        Height="36"
+                        Click="QuarantineButton_Click" />
+
+                    <Button
                         x:Name="BlockButton"
                         MinWidth="96"
                         Height="36"

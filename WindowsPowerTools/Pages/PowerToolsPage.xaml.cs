@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
@@ -108,8 +108,8 @@ namespace WindowsPowerTools.Pages
 
             _initialized = true;
 
-            // 需要驱动的功能仅在高级模式下显示
-            ApplyAdvancedModeVisibility();
+            // 内核功能仅在内核开关开启时显示
+            ApplyKernelVisibility();
 
             // 卡片默认收起，箭头按当前状态初始化
             SetPinExpanded(false);
@@ -118,7 +118,7 @@ namespace WindowsPowerTools.Pages
             // 页面在可视期间才订阅语言变更与按键捕获，离开时退订，避免静态事件长期持有页面实例
             Loaded += (_, _) =>
             {
-                ApplyAdvancedModeVisibility();
+                ApplyKernelVisibility();
                 Localization.LanguageChanged += ApplyLanguage;
                 if (App.MainWindow is { } window)
                 {
@@ -233,13 +233,16 @@ namespace WindowsPowerTools.Pages
             AntiCaptureClick6Item.Content = string.Format(Localization.T("AiWakeClickCount"), 6);
             KillHungCardTitle.Text = Localization.T("KillHungCardTitle");
             KillHungCardDescription.Text = Localization.T(
-                AppSettings.AdvancedMode
+                AppSettings.KernelEnabled
                     ? "KillHungCardDescription"
                     : "KillHungCardDescriptionNormal");
             ForceDeleteCardTitle.Text = Localization.T("ForceDeleteCardTitle");
             ForceDeleteCardDescription.Text = Localization.T("ForceDeleteCardDescription");
             RansomwareCardTitle.Text = Localization.T("RansomwareCardTitle");
             RansomwareCardDescription.Text = Localization.T("RansomwareCardDescription");
+            IsolationCardTitle.Text = Localization.T("IsolationCardTitle");
+            IsolationCardDescription.Text = Localization.T("IsolationCardDescription");
+            IsolationOpenButton.Content = Localization.T("IsolationOpen");
             SetPinExpanded(_pinExpanded);
             SetAntiCaptureExpanded(_antiCaptureExpanded);
 
@@ -283,20 +286,21 @@ namespace WindowsPowerTools.Pages
         }
 
         /// <summary>
-        /// 按高级模式刷新本页：强制删除与勒索病毒防护都需要驱动，只在高级模式下显示；
-        /// 卡死窗口强制关闭始终显示（非高级模式时只是普通结束进程）。
+        /// 按内核开关刷新本页：强制删除、勒索病毒防护与软件隔离都需要驱动，只在开启内核功能时显示；
+        /// 卡死窗口强制关闭始终显示（未开启内核功能时只是普通结束进程）。
         /// </summary>
-        public void ApplyAdvancedModeVisibility()
+        public void ApplyKernelVisibility()
         {
-            Visibility visibility = AppSettings.AdvancedMode
+            Visibility visibility = AppSettings.KernelEnabled
                 ? Visibility.Visible
                 : Visibility.Collapsed;
 
             ForceDeleteCard.Visibility = visibility;
             RansomwareCard.Visibility = visibility;
+            IsolationCard.Visibility = visibility;
 
             KillHungCardDescription.Text = Localization.T(
-                AppSettings.AdvancedMode
+                AppSettings.KernelEnabled
                     ? "KillHungCardDescription"
                     : "KillHungCardDescriptionNormal");
         }
@@ -319,7 +323,7 @@ namespace WindowsPowerTools.Pages
                 return;
             }
 
-            if (!AppSettings.AdvancedMode)
+            if (!AppSettings.KernelEnabled)
             {
                 RansomwareToggleSwitch.IsOn = false;
                 ToastService.Show(Localization.T("RansomwareAdvancedRequired"));
@@ -2181,6 +2185,16 @@ namespace WindowsPowerTools.Pages
 
             _pngIcoDialog = dialog;
             _ = dialog.ShowAsync();
+        }
+
+        // ------------------------------------------------------------------
+        // 软件隔离
+        // ------------------------------------------------------------------
+
+        /// <summary>切换到侧边栏的软件隔离标签页。</summary>
+        private void IsolationOpenButton_Click(object sender, RoutedEventArgs e)
+        {
+            App.MainWindow?.OpenIsolationPage();
         }
 
         /// <summary>未打包应用必须给文件选择器指定宿主窗口，否则弹不出对话框。</summary>

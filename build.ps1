@@ -39,7 +39,7 @@
     跳过 Inno Setup 安装包（仅 Release 有效）。
 
 .PARAMETER SkipSign
-    跳过签名（仅 Release 有效）。C:\Users\Administrator\Documents\Virtual Machines\macOS 26\macOS 26.vmdk
+    跳过签名（仅 Release 有效）。
 
 .PARAMETER CertPath
     代码签名 pfx 证书路径。
@@ -82,6 +82,8 @@ param(
     [switch]$SkipInstaller,
 
     [switch]$SkipSign,
+
+    [switch]$NoLaunch,
 
     [string]$CertPath = 'C:\Users\Administrator\Desktop\Cert\BytesThrong Cert.pfx',
 
@@ -1054,8 +1056,8 @@ if ($setupResult) {
     Write-Host '安装包：双击 dist\installer 下的 Setup.exe 安装（需要管理员权限）。' -ForegroundColor DarkGray
 }
 
-# Debug 模式：编译完成后自动运行程序，省去手动打开
-if ($IsDebug -and $exeResult) {
+# Debug 模式：编译完成后自动运行程序，省去手动打开（-NoLaunch 时跳过）
+if ($IsDebug -and $exeResult -and -not $NoLaunch) {
     Write-Host ''
     Write-Host "Debug 构建完成，正在启动：$exeResult" -ForegroundColor Cyan
     Start-Process -FilePath $exeResult

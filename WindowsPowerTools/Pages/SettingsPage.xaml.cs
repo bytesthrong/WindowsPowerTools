@@ -1,4 +1,5 @@
-﻿using System.Reflection;
+using System.Reflection;
+using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using WindowsPowerTools.Services;
@@ -56,10 +57,10 @@ namespace WindowsPowerTools.Pages
             // 关闭按钮回退托盘
             TrayToggleSwitch.IsOn = AppSettings.MinimizeToTray;
 
-            // 高级模式（决定侧边栏是否显示「程序员」）
-            AdvancedModeToggle.IsOn = AppSettings.AdvancedMode;
+            // 内核开关（决定是否显示内核功能）
+            AdvancedModeToggle.IsOn = AppSettings.KernelEnabled;
 
-            // 高级子项：启动时自动加载驱动
+            // 内核子项：启动时自动加载驱动
             AutoLoadDriverToggle.IsOn = AppSettings.AutoLoadDriver;
             UpdateAutoLoadDriverState();
 
@@ -185,29 +186,65 @@ namespace WindowsPowerTools.Pages
             AppSettings.Save();
         }
 
-        private void AdvancedModeToggle_Toggled(object sender, RoutedEventArgs e)
+        private async void AdvancedModeToggle_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_initialized)
             {
                 return;
             }
 
-            AppSettings.AdvancedMode = AdvancedModeToggle.IsOn;
+            bool enabled = AdvancedModeToggle.IsOn;
+            AppSettings.KernelEnabled = enabled;
             AppSettings.Save();
 
-            // 高级模式决定子项是否可操作
+            // 内核开关决定子项是否可操作
             UpdateAutoLoadDriverState();
 
-            // 立即刷新侧边栏的「程序员」入口
-            App.MainWindow?.ApplyAdvancedMode();
+            // 立即刷新侧边栏、各页面与后台功能
+            App.MainWindow?.ApplyKernelMode();
+            AppLog.Operation(enabled ? "内核功能：已打开" : "内核功能：已关闭");
+
+            if (enabled || !DriverClient.IsDriverRunning())
+            {
+                return;
+            }
+
+            // 关闭内核开关时连驱动一起停掉，避免文件保护、软件隔离等内核状态在后台继续生效
+            AdvancedModeToggle.IsEnabled = false;
+            try
+            {
+                (DriverLoadService.StopState state, int errorCode, string errorMessage) = await Task.Run(() =>
+                {
+                    DriverLoadService.StopState result =
+                        DriverLoadService.Stop(out int code, out string message);
+                    return (result, code, message);
+                });
+
+                if (state == DriverLoadService.StopState.Success)
+                {
+                    AppLog.Operation("内核功能：已关闭并卸载驱动");
+                }
+                else if (state != DriverLoadService.StopState.NotRunning)
+                {
+                    AppLog.Error(
+                        $"内核功能：关闭时卸载驱动失败（{state}），Win32 {errorCode} {errorMessage}");
+                    ToastService.Show(state == DriverLoadService.StopState.StaleDriver
+                        ? Localization.T("DriverStaleMessage")
+                        : string.Format(Localization.T("DriverUnloadFailed"), errorCode, errorMessage));
+                }
+            }
+            finally
+            {
+                AdvancedModeToggle.IsEnabled = true;
+            }
         }
 
-        /// <summary>「启动时自动加载驱动」仅在高级模式开启时可操作。</summary>
+        /// <summary>「启动时自动加载驱动」属于内核功能，仅在内核开关开启时显示。</summary>
         private void UpdateAutoLoadDriverState()
         {
             bool enabled = AdvancedModeToggle.IsOn;
             AutoLoadDriverToggle.IsEnabled = enabled;
-            AutoLoadDriverCard.Opacity = enabled ? 1 : 0.5;
+            AutoLoadDriverCard.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void AutoLoadDriverToggle_Toggled(object sender, RoutedEventArgs e)

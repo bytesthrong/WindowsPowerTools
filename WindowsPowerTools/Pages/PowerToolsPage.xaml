@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Page
     x:Class="WindowsPowerTools.Pages.PowerToolsPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -488,7 +488,7 @@
                 </Grid>
             </Border>
 
-            <!-- 勒索病毒防护：诱饵文件监控（需要内核驱动，仅高级模式显示） -->
+                            <!-- 勒索病毒防护：诱饵文件监控（需要内核驱动，仅内核开关开启时显示） -->
             <Border
                 x:Name="RansomwareCard"
                 Padding="16,14"
@@ -525,6 +525,46 @@
                         MinWidth="0"
                         VerticalAlignment="Center"
                         Toggled="RansomwareToggleSwitch_Toggled" />
+                </Grid>
+            </Border>
+
+                            <!-- 软件隔离：为指定程序限制磁盘访问、禁止遍历窗口与进程（需要内核驱动，仅内核开关开启时显示） -->
+            <Border
+                x:Name="IsolationCard"
+                Padding="16,14"
+                CornerRadius="14"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderThickness="1"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                Visibility="Collapsed">
+                <Grid ColumnSpacing="16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <FontIcon
+                        Grid.Column="0"
+                        Glyph="&#xE72E;"
+                        FontSize="20"
+                        VerticalAlignment="Center" />
+
+                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock x:Name="IsolationCardTitle" />
+                        <TextBlock
+                            x:Name="IsolationCardDescription"
+                            Style="{ThemeResource CaptionTextBlockStyle}"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            TextWrapping="Wrap" />
+                    </StackPanel>
+
+                    <Button
+                        x:Name="IsolationOpenButton"
+                        Grid.Column="2"
+                        MinWidth="0"
+                        VerticalAlignment="Center"
+                        Click="IsolationOpenButton_Click" />
                 </Grid>
             </Border>
 

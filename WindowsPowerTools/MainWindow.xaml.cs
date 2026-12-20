@@ -1,4 +1,4 @@
-﻿﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -163,7 +163,7 @@ namespace WindowsPowerTools
             SetUpPinFollowTimer();
 
             ApplyLanguage();
-            ApplyAdvancedMode();
+            ApplyKernelMode();
             ApplyAiEnabled();
             Localization.LanguageChanged += ApplyLanguage;
 
@@ -706,7 +706,7 @@ namespace WindowsPowerTools
             _hungFirstPressTick = 0;
         }
 
-        /// <summary>先普通结束进程；失败且高级模式 + 驱动已加载时改用内核结束。</summary>
+        /// <summary>先普通结束进程；失败且内核开关开启、驱动已加载时改用内核结束。</summary>
         private async Task ForceCloseHungWindowAsync(uint processId)
         {
             if (_killHungBusy)
@@ -752,7 +752,7 @@ namespace WindowsPowerTools
                     }
                 }
 
-                if (!success && AppSettings.AdvancedMode && DriverClient.IsDriverRunning())
+                if (!success && AppSettings.KernelEnabled && DriverClient.IsDriverRunning())
                 {
                     foreach (ProcessKillMethod method in new[]
                     {
@@ -938,8 +938,48 @@ namespace WindowsPowerTools
             SetForegroundWindow(hwnd);
         }
 
-        /// <summary>被其他实例唤起时显示并激活主界面。</summary>
-        public void ShowFromOtherInstance() => ShowFromTray();
+        /// <summary>被其他实例唤起时显示并激活主界面，并处理随附的「在文件视图查看」请求。</summary>
+        public void ShowFromOtherInstance()
+        {
+            ShowFromTray();
+            TryOpenPendingFileViewRequest();
+        }
+
+        /// <summary>处理其他实例留下的「在「文件」视图查看」请求（没有请求时什么也不做）。</summary>
+        public void TryOpenPendingFileViewRequest()
+        {
+            string? path = FileContextMenuService.TakePendingFileViewPath();
+            if (path is null)
+            {
+                return;
+            }
+
+            OpenInFileView(path);
+        }
+
+        /// <summary>资源管理器「在「文件」视图查看」：切到程序员页的「文件」标签并定位到目标路径。</summary>
+        public void OpenInFileView(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+
+            ShowFromTray();
+
+            // 选中态会顺带触发一次导航；已在程序员页时再补一次保证内容就位
+            SelectNavItem("programmer");
+            NavigateTo(typeof(ProgrammerPage));
+
+            // 页面刚导航过来时还没完成布局，交由页面在就绪后再定位
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (ContentFrame.Content is ProgrammerPage programmer)
+                {
+                    programmer.ShowFilePath(path);
+                }
+            });
+        }
 
         /// <summary>收到 --exit 请求：走正常退出流程（停驱动、释放托盘与快捷键等资源）。</summary>
         public void ExitFromOtherInstance() => ExitApplication();
@@ -985,7 +1025,7 @@ namespace WindowsPowerTools
 
             if (PrivilegeService.IsElevated)
             {
-                // 管理员身份已确认：按设置自动加载内核驱动（未开启高级模式时不执行）
+                // 管理员身份已确认：按设置自动加载内核驱动（未开启内核功能时不执行）
                 _ = AutoLoadDriverAsync();
                 return;
             }
@@ -1013,11 +1053,11 @@ namespace WindowsPowerTools
         }
 
         /// <summary>
-        /// 按设置自动加载内核驱动：仅在开启高级模式且开启「启动时自动加载驱动」时执行。
+        /// 按设置自动加载内核驱动：仅在开启内核功能且开启「启动时自动加载驱动」时执行。
         /// </summary>
         private async Task AutoLoadDriverAsync()
         {
-            if (!AppSettings.AdvancedMode || !AppSettings.AutoLoadDriver)
+            if (!AppSettings.KernelEnabled || !AppSettings.AutoLoadDriver)
             {
                 return;
             }
@@ -1066,6 +1106,7 @@ namespace WindowsPowerTools
             HomeNavItem.Content = Localization.T("NavHome");
             PowerToolsNavItem.Content = Localization.T("NavPowerTools");
             ProgrammerNavItem.Content = Localization.T("NavProgrammer");
+            IsolationNavItem.Content = Localization.T("NavIsolation");
             AiNavItem.Content = Localization.T("NavAi");
             SettingsNavItem.Content = Localization.T("NavSettings");
             SearchPlaceholderText.Text = Localization.T("SearchPlaceholder");
@@ -1082,28 +1123,45 @@ namespace WindowsPowerTools
             FileContextMenuService.Apply();
         }
 
-        /// <summary>按设置刷新「高级模式」：只有打开时才显示侧边栏的「程序员」入口。</summary>
-        public void ApplyAdvancedMode()
+        /// <summary>按内核开关刷新界面与功能：关闭时隐藏所有内核入口，并停用内核相关后台功能。</summary>
+        public void ApplyKernelMode()
         {
-            // 复用搜索过滤逻辑：空查询时按高级模式决定程序员入口是否可见
+            // 复用搜索过滤逻辑：空查询时按内核开关决定哪些入口可见
             ApplySearchFilter(SearchBox.Text.Trim());
 
-            // 需要驱动的功能（强制删除 / 勒索病毒防护）只在高级模式下出现
+            // 页面内的内核控件随开关显隐
             if (ContentFrame.Content is PowerToolsPage powerTools)
             {
-                powerTools.ApplyAdvancedModeVisibility();
+                powerTools.ApplyKernelVisibility();
             }
 
-            // 关闭高级模式时移除强制删除右键菜单，并停止勒索病毒防护
+            if (ContentFrame.Content is ProgrammerPage programmer)
+            {
+                programmer.ApplyKernelVisibility();
+            }
+
+            // 关闭内核开关时移除文件右键菜单，并停止勒索病毒防护
             FileContextMenuService.Apply();
             RansomwareGuardService.SyncWithSettings();
 
-            // 关闭高级模式时若正停留在程序员页，退回首页
-            if (!AppSettings.AdvancedMode && ContentFrame.Content is ProgrammerPage)
+            // 「程序员」页保留非内核功能；只有软件隔离页在关闭内核开关时退回首页
+            if (!AppSettings.KernelEnabled && ContentFrame.Content is IsolationPage)
             {
                 HomeNavItem.IsSelected = true;
                 NavigateTo(typeof(HomePage));
             }
+        }
+
+        /// <summary>打开软件隔离页（超级功能卡片调用，仅内核开关开启时可用）。</summary>
+        public void OpenIsolationPage()
+        {
+            if (!AppSettings.KernelEnabled)
+            {
+                return;
+            }
+
+            SelectNavItem("isolation");
+            NavigateTo(typeof(IsolationPage));
         }
 
         /// <summary>按设置刷新 AI 功能：关闭时隐藏 AI 入口、停用全局唤醒并退出 AI 页。</summary>
@@ -1199,6 +1257,17 @@ namespace WindowsPowerTools
                 case "programmer":
                     NavigateTo(typeof(ProgrammerPage));
                     break;
+                case "isolation":
+                    if (AppSettings.KernelEnabled)
+                    {
+                        NavigateTo(typeof(IsolationPage));
+                    }
+                    else
+                    {
+                        NavigateTo(typeof(HomePage));
+                    }
+
+                    break;
                 case "ai":
                     if (AppSettings.AiEnabled)
                     {
@@ -1233,10 +1302,11 @@ namespace WindowsPowerTools
                 CancelPageEviction(current);
             }
 
-            // 普通页面默认不缓存；需要保留状态的页面在离开 1 分钟后销毁（AI 页面除外）
+            // 普通页面默认不缓存；需要保留状态的页面在离开 1 分钟后销毁（AI 与程序员页除外）
             if (previous is not null
                 && !ReferenceEquals(previous, ContentFrame.Content)
                 && previous is not AiPage
+                && previous is not ProgrammerPage
                 && previous.NavigationCacheMode != NavigationCacheMode.Disabled)
             {
                 SchedulePageEviction(previous);
@@ -1322,6 +1392,7 @@ namespace WindowsPowerTools
             yield return (HomeNavItem, "home");
             yield return (PowerToolsNavItem, "powertools");
             yield return (ProgrammerNavItem, "programmer");
+            yield return (IsolationNavItem, "isolation");
             yield return (AiNavItem, "ai");
             yield return (SettingsNavItem, "settings");
         }
@@ -1368,8 +1439,9 @@ namespace WindowsPowerTools
         {
             foreach ((NavigationViewItem item, string tag) in NavItems())
             {
-                // 高级模式关闭时，「程序员」入口始终隐藏；AI 功能关闭时隐藏 AI 入口
-                bool available = (AppSettings.AdvancedMode || tag != "programmer")
+                // 内核开关关闭时，「软件隔离」入口始终隐藏；AI 功能关闭时隐藏 AI 入口
+                bool kernelOnly = tag == "isolation";
+                bool available = (AppSettings.KernelEnabled || !kernelOnly)
                     && (AppSettings.AiEnabled || tag != "ai");
                 bool visible = available && (query.Length == 0 || PageMatches(tag, query));
                 item.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
@@ -1381,7 +1453,9 @@ namespace WindowsPowerTools
         {
             foreach (SearchKeyword keyword in AppSettings.SearchKeywords)
             {
-                if (keyword.Tag == pageTag && keyword.Matches(query))
+                if (keyword.Tag == pageTag
+                    && (AppSettings.KernelEnabled || !keyword.KernelOnly)
+                    && keyword.Matches(query))
                 {
                     return true;
                 }
@@ -1396,7 +1470,7 @@ namespace WindowsPowerTools
             var hits = new List<SearchKeyword>();
             foreach (SearchKeyword keyword in AppSettings.SearchKeywords)
             {
-                if (!AppSettings.AdvancedMode && keyword.Tag == "programmer")
+                if (!AppSettings.KernelEnabled && keyword.KernelOnly)
                 {
                     continue;
                 }

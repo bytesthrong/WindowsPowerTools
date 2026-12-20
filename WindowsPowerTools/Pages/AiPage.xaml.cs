@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
@@ -116,8 +116,17 @@ namespace WindowsPowerTools.Pages
             /// <summary>本轮输出的 token 数与平均速度；载入历史时为 null。</summary>
             public AiChatResult? Stats { get; set; }
 
-            /// <summary>Agent 任务未调用 finish_task 或异常结束：显示「重试」按钮从最后一步继续。</summary>
-            public bool NeedsRetry { get; set; }
+            /// <summary>Agent 任务尚未调用 finish_task：最后一轮时显示「继续任务」链接。</summary>
+            public bool NeedsContinue { get; set; }
+
+            /// <summary>不展示 AI 直接输出的正文，只展示 show_user / tell_user 等工具给出的内容。</summary>
+            public bool HideContent { get; set; }
+
+            /// <summary>本轮全部完成时的计划快照，渲染在任务展开框内容的最上面。</summary>
+            public List<AiPlanItem> CompletedPlan { get; set; } = new();
+
+            /// <summary>这一轮对话自己的计划（每轮独立，不与其他轮共用）。</summary>
+            public List<AiPlanItem> Plan { get; set; } = new();
         }
 
         /// <summary>本次会话的问答历史（不持久化，清空后即丢弃）；思考过程随助手消息一起保留以便折叠查看。</summary>
@@ -143,6 +152,26 @@ namespace WindowsPowerTools.Pages
 
         private int _contextCompressedTurns;
 
+        /// <summary>历史里追加过的所有压缩上下文；_currentContextId 指向当前使用的那一条。</summary>
+        private readonly List<ChatHistoryContext> _contexts = new();
+
+        private int _currentContextId;
+
+        /// <summary>当前任务的 Agent 状态（未完成时随对话文件保存，用于继续任务）。</summary>
+        private AiAgentState? _agentState;
+
+        /// <summary>任务计划（计划工具读写，随对话文件保存）。</summary>
+        private readonly List<AiPlanItem> _planItems = new();
+
+        private readonly object _planLock = new();
+
+        /// <summary>计划浮窗是否展开、宽度比例，以及拖拽调整宽度时的起点。</summary>
+        private bool _planPanelExpanded = true;
+        private double _planWidthRatio = 0.32;
+        private bool _planResizing;
+        private double _planResizeStartX;
+        private double _planResizeStartWidth;
+
         /// <summary>对话区末尾的小字提示（正在思考 / 正在联网搜索）。</summary>
         private string _statusHint = string.Empty;
 
@@ -165,10 +194,19 @@ namespace WindowsPowerTools.Pages
 
         private int _thoughtProcessedChars;
 
-        /// <summary>Agent 任务开始时间与运行中的用时标题。</summary>
+        /// <summary>首个 token 到达后的任务计时起点；首字前 _taskClockRunning 为 false，不累计用时。</summary>
         private DateTime _taskStartedAt;
 
+        private bool _taskClockRunning;
+
+        /// <summary>继续任务时沿用的此前用时。</summary>
+        private TimeSpan _taskBaseDuration;
+
         private Expander? _streamTraceExpander;
+
+        private ProgressRing? _taskSpinner;
+
+        private TextBlock? _taskHeaderText;
 
         private DispatcherTimer? _taskTimer;
 
@@ -179,8 +217,14 @@ namespace WindowsPowerTools.Pages
 
         private TextBlock? _streamHint;
 
+        /// <summary>问答模式在首个 token 返回前的加载转圈。</summary>
+        private ProgressRing? _qaWaitSpinner;
+
         /// <summary>Agent 步骤容器（思考块下方、正文上方）。</summary>
         private StackPanel? _streamStepsPanel;
+
+        /// <summary>全部计划完成后嵌入当前任务进行展开框最上面的计划块。</summary>
+        private StackPanel? _streamPlanHost;
 
         /// <summary>本次回答的 Agent 步骤控件。</summary>
         private readonly Dictionary<string, AgentStepUi> _agentSteps = new();
@@ -291,6 +335,10 @@ namespace WindowsPowerTools.Pages
         public AiPage()
         {
             InitializeComponent();
+
+            _planPanelExpanded = AppSettings.AiPlanExpanded;
+            _planWidthRatio = AppSettings.AiPlanWidthRatio;
+            ChatHost.SizeChanged += (_, _) => UpdatePlanPanelLayout();
 
             ApplyLanguage();
 
@@ -470,8 +518,10 @@ namespace WindowsPowerTools.Pages
 
             ApplyConfigLanguage();
             UpdateThinkingButtonText();
+            ApplyPlanPanelLanguage();
 
             RenderConversation();
+            RefreshPlanPanel();
         }
 
         /// <summary>设置里的模式字符串 → 枚举。</summary>
@@ -707,7 +757,8 @@ namespace WindowsPowerTools.Pages
         /// <summary>把历史 md 文件读回当前对话，可继续追加提问。</summary>
         private void LoadHistory(string path)
         {
-            List<ChatHistoryTurn> turns = ChatHistoryService.Load(path);
+            ChatHistoryDocument? document = ChatHistoryService.LoadDocument(path);
+            List<ChatHistoryTurn> turns = document?.Turns ?? new List<ChatHistoryTurn>();
             if (turns.Count == 0)
             {
                 return;
@@ -720,12 +771,48 @@ namespace WindowsPowerTools.Pages
 
             _qaTurns.Clear();
             ResetContextCompression();
+            _agentState = null;
+            lock (_planLock)
+            {
+                _planItems.Clear();
+            }
+
+            if (document is not null)
+            {
+                foreach (ChatHistoryContext context in document.Contexts ?? new List<ChatHistoryContext>())
+                {
+                    _contexts.Add(context);
+                }
+
+                _currentContextId = document.CurrentContextId;
+                ChatHistoryContext? current = _contexts.FirstOrDefault(
+                    context => context.Id == _currentContextId);
+                _contextSummary = current?.Summary ?? string.Empty;
+                _contextCompressedTurns = Math.Min(
+                    current?.CoveredTurns ?? 0, turns.Count);
+
+                _agentState = document.AgentState is { Messages.Count: > 0 }
+                    ? document.AgentState
+                    : null;
+            }
+
             foreach (ChatHistoryTurn record in turns)
             {
                 var turn = new ChatTurn(record.Role, record.Content, record.Reasoning)
                 {
                     Notes = new List<string>(record.Notes),
                     Duration = TimeSpan.FromSeconds(record.DurationSeconds),
+                    NeedsContinue = record.NeedsContinue,
+                    HideContent = record.HideContent,
+                    Plan = CopyPlanItems(record.Plan ?? new List<AiPlanItem>()),
+                    CompletedPlan = (record.CompletedPlan ?? new List<AiPlanItem>())
+                        .Select(item => new AiPlanItem
+                        {
+                            Id = item.Id,
+                            Title = item.Title,
+                            Completed = item.Completed,
+                        })
+                        .ToList(),
                     Steps = record.Steps.Select(step => new AgentStepSnapshot
                     {
                         Kind = step.Kind,
@@ -742,6 +829,43 @@ namespace WindowsPowerTools.Pages
                 _qaTurns.Add(turn);
             }
 
+            // 兼容旧记录：此前计划存在文档级字段里，没有按轮保存；迁移到最后一条助手消息
+            List<AiPlanItem> legacyPlan = document?.Plan ?? new List<AiPlanItem>();
+            if (legacyPlan.Count > 0
+                && !_qaTurns.Any(turn => turn.Role == "assistant" && turn.Plan.Count > 0))
+            {
+                int lastAssistant = _qaTurns.FindLastIndex(turn => turn.Role == "assistant");
+                if (lastAssistant >= 0)
+                {
+                    _qaTurns[lastAssistant].Plan = CopyPlanItems(legacyPlan);
+                }
+            }
+
+            // 旧记录没有单独保存完成快照：某轮自己的计划全部完成时，补一份到该轮的展开框
+            foreach (ChatTurn assistantTurn in _qaTurns.Where(turn => turn.Role == "assistant"))
+            {
+                if (assistantTurn.Plan.Count > 0
+                    && assistantTurn.Plan.All(item => item.Completed)
+                    && assistantTurn.CompletedPlan.Count == 0)
+                {
+                    assistantTurn.CompletedPlan = CopyPlanItems(assistantTurn.Plan);
+                }
+            }
+
+            // 当前正在使用的计划就是最后一轮助手自己的计划；如果最后一条是用户消息，本轮还没有计划
+            lock (_planLock)
+            {
+                _planItems.Clear();
+                ChatTurn? lastTurn = _qaTurns.Count > 0 ? _qaTurns[_qaTurns.Count - 1] : null;
+                if (lastTurn is { Role: "assistant" })
+                {
+                    foreach (AiPlanItem item in CopyPlanItems(lastTurn.Plan))
+                    {
+                        _planItems.Add(item);
+                    }
+                }
+            }
+
             EndEdit(clearInput: true);
             _historyPath = path;
 
@@ -750,6 +874,7 @@ namespace WindowsPowerTools.Pages
             ScrollToBottomButton.Visibility = Visibility.Collapsed;
 
             RenderConversation();
+            RefreshPlanPanel();
             AppLog.Operation($"AI 问答：载入历史 {Path.GetFileName(path)}");
         }
 
@@ -1265,9 +1390,15 @@ namespace WindowsPowerTools.Pages
             {
                 _qaTurns.RemoveRange(_editingIndex, _qaTurns.Count - _editingIndex);
                 ResetContextCompression();
+                _agentState = null;
+                lock (_planLock)
+                {
+                    _planItems.Clear();
+                }
             }
 
             EndEdit(clearInput: true);
+            RefreshPlanPanel();
 
             // 图片单独留一份给气泡显示：原文（含 [图片附件：…] 占位行）仍照旧发给模型
             var userTurn = new ChatTurn("user", outgoing)
@@ -1305,6 +1436,8 @@ namespace WindowsPowerTools.Pages
         {
             _contextSummary = string.Empty;
             _contextCompressedTurns = 0;
+            _contexts.Clear();
+            _currentContextId = 0;
         }
 
         /// <summary>超过配置的上下文上限时，把较早的对话交给模型压缩成一段摘要。</summary>
@@ -1357,9 +1490,26 @@ namespace WindowsPowerTools.Pages
                 string summary = await AiService.SummarizeAsync(builder.ToString(), cancellationToken);
                 if (summary.Length > 0)
                 {
+                    // 不修改之前的上下文：追加一条新的上下文记录并标记为当前使用
+                    int nextId = 1;
+                    foreach (ChatHistoryContext existing in _contexts)
+                    {
+                        nextId = Math.Max(nextId, existing.Id + 1);
+                    }
+
+                    _contexts.Add(new ChatHistoryContext
+                    {
+                        Id = nextId,
+                        ParentId = _currentContextId,
+                        Created = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                        Summary = summary,
+                        CoveredTurns = end,
+                    });
+                    _currentContextId = nextId;
                     _contextSummary = summary;
                     _contextCompressedTurns = end;
-                    AppLog.Operation($"AI 上下文：已压缩 {end} 轮对话");
+                    SaveHistory();
+                    AppLog.Operation($"AI 上下文：已压缩 {end} 轮对话（上下文 #{nextId}）");
                 }
             }
             catch (OperationCanceledException)
@@ -1379,7 +1529,12 @@ namespace WindowsPowerTools.Pages
         {
             ChatHistoryService.Save(
                 _historyPath,
-                _qaTurns.Select(ToHistoryRecord).ToList());
+                _qaTurns.Select(ToHistoryRecord).ToList(),
+                // 计划已经按轮保存在每条助手消息里，文档级旧字段清空
+                new List<AiPlanItem>(),
+                new List<ChatHistoryContext>(_contexts),
+                _currentContextId,
+                _agentState);
         }
 
         /// <summary>把一条会话记录转换为可持久化的历史记录。</summary>
@@ -1390,6 +1545,24 @@ namespace WindowsPowerTools.Pages
             Reasoning = turn.Reasoning,
             Notes = new List<string>(turn.Notes),
             DurationSeconds = turn.Duration.TotalSeconds,
+            NeedsContinue = turn.NeedsContinue,
+            HideContent = turn.HideContent,
+            Plan = turn.Plan
+                .Select(item => new AiPlanItem
+                {
+                    Id = item.Id,
+                    Title = item.Title,
+                    Completed = item.Completed,
+                })
+                .ToList(),
+            CompletedPlan = turn.CompletedPlan
+                .Select(item => new AiPlanItem
+                {
+                    Id = item.Id,
+                    Title = item.Title,
+                    Completed = item.Completed,
+                })
+                .ToList(),
             Steps = turn.Steps.Select(step => new ChatHistoryStep
             {
                 Kind = step.Kind,
@@ -1405,7 +1578,7 @@ namespace WindowsPowerTools.Pages
         /// <summary>Agent 每执行一步就把当前进度（含进行中的回答）写入 JSON 历史。</summary>
         private void SaveProgress()
         {
-            if (string.IsNullOrEmpty(_historyPath))
+            if (!_qaBusy || string.IsNullOrEmpty(_historyPath))
             {
                 return;
             }
@@ -1418,7 +1591,11 @@ namespace WindowsPowerTools.Pages
                 Content = _streaming.ToString(),
                 Reasoning = _reasoning.ToString(),
                 Notes = new List<string>(_agentNotes),
-                DurationSeconds = (DateTime.UtcNow - _taskStartedAt).TotalSeconds,
+                DurationSeconds = CurrentTaskDuration().TotalSeconds,
+                NeedsContinue = _aiMode != AiChatMode.Qa && !(_agentState?.TaskFinished ?? false),
+                HideContent = _aiMode != AiChatMode.Qa,
+                Plan = SnapshotPlanItems(),
+                CompletedPlan = SnapshotCompletedPlan(),
                 Steps = SnapshotAgentSteps().Select(step => new ChatHistoryStep
                 {
                     Kind = step.Kind,
@@ -1431,12 +1608,21 @@ namespace WindowsPowerTools.Pages
                 }).ToList(),
             });
 
-            ChatHistoryService.Save(_historyPath, turns);
+            ChatHistoryService.Save(
+                _historyPath,
+                turns,
+                new List<AiPlanItem>(),
+                new List<ChatHistoryContext>(_contexts),
+                _currentContextId,
+                _agentState);
         }
 
-        /// <summary>发起一轮请求：发送与重新生成共用（调用前 _qaTurns 的最后一条必须是用户提问）。</summary>
-        private async Task RequestAnswerAsync(List<AttachmentItem> imageAttachments)
+        /// <summary>
+        /// 发起一轮请求：发送与重新生成共用；resumeTurn 不为 null 时表示从这条未完成的助手轮继续任务。
+        /// </summary>
+        private async Task RequestAnswerAsync(List<AttachmentItem> imageAttachments, ChatTurn? resumeTurn = null)
         {
+            bool resume = resumeTurn is not null;
             _qaBusy = true;
             UpdateSendButtonAppearance();
 
@@ -1446,51 +1632,114 @@ namespace WindowsPowerTools.Pages
 
             _streaming.Clear();
             _reasoning.Clear();
+            if (resume && !string.IsNullOrEmpty(resumeTurn!.Reasoning))
+            {
+                _reasoning.Append(resumeTurn.Reasoning);
+            }
+
             _thinking = true;
             _statusHint = Localization.T("AiQaThinking");
 
-            // 新一轮回答：清空上一轮的步骤数据
-            lock (_agentRecordsLock)
+            if (resume)
             {
-                _agentRecords.Clear();
+                // 保留上一轮已完成的步骤 / 提示，继续累加
+                lock (_agentRecordsLock)
+                {
+                    _agentRecords.Clear();
+                    int sequence = 0;
+                    foreach (AgentStepSnapshot step in resumeTurn!.Steps)
+                    {
+                        var record = new AgentStepRecord
+                        {
+                            Id = $"resume-{sequence}",
+                            Sequence = sequence,
+                            Kind = step.Kind,
+                            Header = step.Header,
+                            Diff = step.Diff,
+                            Success = step.Success,
+                        };
+                        record.Buffer.Append(step.Output);
+                        _agentRecords.Add(record);
+                        sequence++;
+                    }
+
+                    _agentStepSequence = sequence;
+                }
+
+                _agentNotes.Clear();
+                _agentNotes.AddRange(resumeTurn!.Notes);
+            }
+            else
+            {
+                // 新一轮回答：清空上一轮的步骤数据，并准备新的 Agent 状态
+                lock (_agentRecordsLock)
+                {
+                    _agentRecords.Clear();
+                }
+
+                _agentStepSequence = 0;
+                _agentNotes.Clear();
+                _agentState = _aiMode == AiChatMode.Qa ? null : new AiAgentState();
+                // 每轮对话各自一个计划：新一轮开始时清空上一轮的计划（上一轮的已保存在它自己的助手消息里）
+                lock (_planLock)
+                {
+                    _planItems.Clear();
+                }
             }
 
-            _agentStepSequence = 0;
+            // 计时：新任务从 0 开始；首字返回前不计时，续跑沿用之前用时
+            _taskBaseDuration = resume ? resumeTurn!.Duration : TimeSpan.Zero;
+            _taskClockRunning = false;
+            _taskStartedAt = DateTime.MinValue;
+
             RenderConversation();
-
-            // 上下文超过上限时，先把较早的对话压缩成摘要
-            await CompressContextIfNeededAsync(generationToken);
-
-            // 发给模型的只包含角色与内容（被摘要覆盖的旧轮次不再重复发送）
-            var payload = new List<(string Role, string Content)>(_qaTurns.Count + 1);
-            if (_contextSummary.Length > 0)
+            if (!resume)
             {
-                payload.Add(("user", "[此前对话摘要]\n" + _contextSummary));
+                RefreshPlanPanel();
             }
 
-            int payloadStart = Math.Min(_contextCompressedTurns, _qaTurns.Count);
-            for (int index = payloadStart; index < _qaTurns.Count; index++)
+            // 继续任务由保存的模型消息恢复，不需要重新构建 payload 或上传图片
+            List<(string Role, string Content)>? payload = null;
+            var imageFileIds = new List<string>();
+
+            if (!resume)
             {
-                payload.Add((_qaTurns[index].Role, _qaTurns[index].Content));
+                // 上下文超过上限时，先把较早的对话压缩成摘要
+                await CompressContextIfNeededAsync(generationToken);
+
+                // 发给模型的只包含角色与内容（被摘要覆盖的旧轮次不再重复发送）
+                payload = new List<(string Role, string Content)>(_qaTurns.Count + 1);
+                if (_contextSummary.Length > 0)
+                {
+                    payload.Add(("user", "[此前对话摘要]\n" + _contextSummary));
+                }
+
+                int payloadStart = Math.Min(_contextCompressedTurns, _qaTurns.Count);
+                for (int index = payloadStart; index < _qaTurns.Count; index++)
+                {
+                    payload.Add((_qaTurns[index].Role, _qaTurns[index].Content));
+                }
             }
 
             try
             {
-                // 图片先上传到 DeepSeek Files API，再在对话中用 file_id 引用
-                var imageFileIds = new List<string>();
-                foreach (AttachmentItem image in imageAttachments)
+                if (!resume)
                 {
-                    _statusHint = string.Format(Localization.T("AiUploadingImage"), image.Name);
-                    UpdateStreamBubble();
-                    imageFileIds.Add(await AiService.UploadImageAsync(image.Path, image.Name));
+                    // 图片先上传到 DeepSeek Files API，再在对话中用 file_id 引用
+                    foreach (AttachmentItem image in imageAttachments)
+                    {
+                        _statusHint = string.Format(Localization.T("AiUploadingImage"), image.Name);
+                        UpdateStreamBubble();
+                        imageFileIds.Add(await AiService.UploadImageAsync(image.Path, image.Name));
 
-                    // 粘贴产生的临时图片不再删除：修改该消息时需要重新上传同一文件
+                        // 粘贴产生的临时图片不再删除：修改该消息时需要重新上传同一文件
+                    }
+
+                    _statusHint = Localization.T("AiQaThinking");
+                    UpdateStreamBubble();
                 }
 
-                _statusHint = Localization.T("AiQaThinking");
-                UpdateStreamBubble();
-
-                // Agent 模式：把步骤 / 审批 / 停止按钮回调交给服务层
+                // Agent 模式：把步骤 / 审批 / 停止 / 计划 / 状态保存回调交给服务层
                 AiAgentCallbacks? agentCallbacks = _aiMode == AiChatMode.Qa
                     ? null
                     : new AiAgentCallbacks
@@ -1503,56 +1752,79 @@ namespace WindowsPowerTools.Pages
                         StepStopHandler = OnAgentStepStopHandler,
                         StepFinished = OnAgentStepFinished,
                         ShowUser = OnAgentShowUser,
+                        TellUser = OnAgentShowUser,
                         EnsureDriverAsync = EnsureDriverReadyAsync,
+                        StateChanged = OnAgentStateChanged,
+                        PlanCreate = PlanCreate,
+                        PlanGet = PlanGet,
+                        PlanUpdate = PlanUpdate,
+                        PlanGetLast = PlanGetLast,
                     };
 
-                _taskStartedAt = DateTime.UtcNow;
-                _agentNotes.Clear();
-
-                AiChatResult result = await AiService.AskAsync(
-                    payload,
-                    imageFileIds,
-                    delta =>
-                    {
-                        // 回答正文开始输出：思考阶段结束，思考块自动折叠
-                        _thinking = false;
-                        if (_statusHint == Localization.T("AiQaThinking"))
-                        {
-                            _statusHint = string.Empty;
-                        }
-
-                        _streaming.Append(delta);
-                        QueueStreamUpdate();
-                    },
-                    reasoning =>
+                Action<string> onDelta = delta =>
+                {
+                    // AI 开始返回文字后才开始计时；之前显示转圈
+                    EnsureTaskClockStarted();
+                    // 回答正文开始输出：思考阶段结束，思考块自动折叠
+                    _thinking = false;
+                    if (_statusHint == Localization.T("AiQaThinking"))
                     {
                         _statusHint = string.Empty;
-                        _thinking = true;
-                        _reasoning.Append(reasoning);
-                        QueueStreamUpdate();
-                    },
-                    message =>
-                    {
-                        // 联网搜索 / 抓取时在对话区显示一行小字提示
-                        _statusHint = message;
-                        QueueStreamUpdate();
-                    },
-                    agentCallbacks,
-                    generationToken);
+                    }
 
+                    _streaming.Append(delta);
+                    QueueStreamUpdate();
+                };
+
+                Action<string> onReasoning = reasoning =>
+                {
+                    EnsureTaskClockStarted();
+                    _statusHint = string.Empty;
+                    _thinking = true;
+                    _reasoning.Append(reasoning);
+                    QueueStreamUpdate();
+                };
+
+                Action<string> onTool = message =>
+                {
+                    // 联网搜索 / 抓取时在对话区显示一行小字提示
+                    _statusHint = message;
+                    QueueStreamUpdate();
+                };
+
+                AiChatResult result = resume
+                    ? await AiService.ContinueAgentAsync(
+                        _agentState!, onDelta, onReasoning, onTool, agentCallbacks!, generationToken,
+                        () => EnsureTaskClockStarted())
+                    : await AiService.AskAsync(
+                        payload!, imageFileIds, onDelta, onReasoning, onTool,
+                        agentCallbacks, generationToken, _agentState,
+                        () => EnsureTaskClockStarted());
+
+                bool finished = _aiMode == AiChatMode.Qa || result.TaskFinished;
                 string finalAnswer = result.Text.Length == 0 ? Localization.T("AiBadResponse") : result.Text;
                 _qaTurns.Add(new ChatTurn("assistant", finalAnswer, _reasoning.ToString())
                 {
                     Stats = result,
                     Steps = SnapshotAgentSteps(),
                     Notes = new List<string>(_agentNotes),
-                    Duration = DateTime.UtcNow - _taskStartedAt,
+                    Duration = CurrentTaskDuration(),
+                    NeedsContinue = !finished,
+                    HideContent = _aiMode != AiChatMode.Qa,
+                    Plan = SnapshotPlanItems(),
+                    CompletedPlan = SnapshotCompletedPlan(),
                 });
+                if (finished)
+                {
+                    _agentState = null;
+                }
+
                 SaveHistory();
             }
             catch (OperationCanceledException) when (generationToken.IsCancellationRequested)
             {
-                // 用户点击停止：保留已经生成的内容，并附加“已停止”提示
+                // 用户点击停止时先判断本轮是否已完成（已调用过 finish_task），未完成才显示「继续任务」
+                bool needsContinue = _aiMode != AiChatMode.Qa && !(_agentState?.TaskFinished ?? false);
                 string partial = _streaming.ToString();
                 string stopped = partial.Length > 0
                     ? partial + "\n\n" + Localization.T("AiStopped")
@@ -1561,22 +1833,39 @@ namespace WindowsPowerTools.Pages
                 {
                     Steps = SnapshotAgentSteps(),
                     Notes = new List<string>(_agentNotes),
-                    Duration = DateTime.UtcNow - _taskStartedAt,
-                    NeedsRetry = _aiMode != AiChatMode.Qa,
+                    Duration = CurrentTaskDuration(),
+                    NeedsContinue = needsContinue,
+                    HideContent = _aiMode != AiChatMode.Qa,
+                    Plan = SnapshotPlanItems(),
+                    CompletedPlan = SnapshotCompletedPlan(),
                 });
+                if (!needsContinue)
+                {
+                    _agentState = null;
+                }
+
                 SaveHistory();
                 AppLog.Operation("AI 回答已停止");
             }
             catch (Exception ex)
             {
                 AppLog.Error("AI 问答失败", ex);
+                bool needsContinue = _aiMode != AiChatMode.Qa && !(_agentState?.TaskFinished ?? false);
                 _qaTurns.Add(new ChatTurn("assistant", string.Format(Localization.T("AiQaFailed"), ex.Message))
                 {
                     Steps = SnapshotAgentSteps(),
                     Notes = new List<string>(_agentNotes),
-                    Duration = DateTime.UtcNow - _taskStartedAt,
-                    NeedsRetry = _aiMode != AiChatMode.Qa,
+                    Duration = CurrentTaskDuration(),
+                    NeedsContinue = needsContinue,
+                    Plan = SnapshotPlanItems(),
+                    CompletedPlan = SnapshotCompletedPlan(),
                 });
+                if (!needsContinue)
+                {
+                    _agentState = null;
+                }
+
+                SaveHistory();
             }
             finally
             {
@@ -1630,43 +1919,514 @@ namespace WindowsPowerTools.Pages
             await RequestAnswerAsync(new List<AttachmentItem>());
         }
 
-        /// <summary>
-        /// 「重试」：请求失败 / 手动打断导致任务终止且未调用 finish_task 时，
-        /// 直接丢掉这条失败回答，按原来的用户提问重新请求一次，不额外追加提示内容。
-        /// </summary>
-        private async void RetryTask_Click(object sender, RoutedEventArgs e)
+        /// <summary>「继续任务」超链接：只能继续最后一条尚未完成的助手轮。</summary>
+        private async void ContinueTask_Click(object sender, RoutedEventArgs e)
         {
-            if (_qaBusy || _aiMode == AiChatMode.Qa || sender is not FrameworkElement { Tag: int index })
+            if (sender is FrameworkElement { Tag: int index })
+            {
+                await ContinueTaskAsync(index);
+            }
+        }
+
+        private async Task ContinueTaskAsync(int index)
+        {
+            if (_qaBusy || index <= 0 || index != _qaTurns.Count - 1)
             {
                 return;
             }
 
-            // 只能重试最后一轮，避免破坏后续已完成的对话
-            if (index != _qaTurns.Count - 1 || index <= 0)
-            {
-                return;
-            }
-
-            ChatTurn failed = _qaTurns[index];
+            ChatTurn incomplete = _qaTurns[index];
             ChatTurn userTurn = _qaTurns[index - 1];
-            if (failed.Role != "assistant" || !failed.NeedsRetry ||
-                userTurn.Role != "user")
+            if (incomplete.Role != "assistant" || !incomplete.NeedsContinue
+                || userTurn.Role != "user")
             {
                 return;
             }
 
-            // 去掉失败的助手回答，最后一条仍是原来的用户提问，直接重新请求
-            _qaTurns.RemoveAt(index);
-            SaveHistory();
-            RenderConversation();
+            // 继续任务需要工具循环；如果当前是问答模式，改用询问批准模式继续
+            if (_aiMode == AiChatMode.Qa)
+            {
+                _aiMode = AiChatMode.AgentAsk;
+                AiModeComboBox.SelectedIndex = (int)_aiMode;
+                ApplyThinkingPolicy();
+            }
 
             List<AttachmentItem> images = userTurn.Attachments
                 .Where(attachment => attachment.IsImage)
                 .ToList();
-            await RequestAnswerAsync(images);
+            bool canResume = _agentState is { Messages.Count: > 1 };
+            _qaTurns.RemoveAt(index);
+
+            if (!canResume)
+            {
+                // 旧历史没有保存任务状态：丢掉这条未完成的回答，按原提问重新请求
+                _agentState = null;
+                SaveHistory();
+                RenderConversation();
+                await RequestAnswerAsync(images);
+                return;
+            }
+
+            // 带着之前的步骤和用时进入续跑流程
+            await RequestAnswerAsync(images, incomplete);
         }
 
-        /// <summary>回答下方的统计行：平均输出速度、输出 token 数；最后一轮附带「重新生成」。</summary>
+        /// <summary>Agent 状态变化：排队保存进度（历史文件或当前分片）。</summary>
+        private void OnAgentStateChanged()
+        {
+            DispatcherQueue.TryEnqueue(SaveProgress);
+        }
+
+        private static string FormatPlanList(IReadOnlyList<AiPlanItem> items, string header)
+        {
+            var builder = new StringBuilder(header).Append('\n');
+            foreach (AiPlanItem item in items)
+            {
+                builder.Append(item.Completed ? "[已完成] " : "[未完成] ")
+                    .Append('#').Append(item.Id).Append(' ').AppendLine(item.Title);
+            }
+
+            return builder.ToString().TrimEnd();
+        }
+
+        /// <summary>调用方已持有 _planLock 时使用。</summary>
+        private string FormatPlanLocked()
+        {
+            return _planItems.Count == 0
+                ? "当前没有计划。"
+                : FormatPlanList(_planItems, "当前计划：");
+        }
+
+        private string PlanCreate(IReadOnlyList<string> items)
+        {
+            lock (_planLock)
+            {
+                _planItems.Clear();
+                int id = 1;
+                foreach (string item in items)
+                {
+                    string title = (item ?? string.Empty).Trim();
+                    if (title.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    _planItems.Add(new AiPlanItem { Id = id++, Title = title, Completed = false });
+                }
+
+                DispatcherQueue.TryEnqueue(SaveProgress);
+                DispatcherQueue.TryEnqueue(RefreshPlanPanel);
+                return "已制定计划：\n" + FormatPlanLocked();
+            }
+        }
+
+        private string PlanGet()
+        {
+            lock (_planLock)
+            {
+                return FormatPlanLocked();
+            }
+        }
+
+        /// <summary>
+        /// 获取上一轮（最近一条助手消息）的计划及完成度；copyToCurrent 为 true 时
+        /// 深拷贝一份作为本轮自己的计划（会替换本轮当前计划）。
+        /// </summary>
+        private string PlanGetLast(bool copyToCurrent)
+        {
+            ChatTurn? previous = null;
+            for (int index = _qaTurns.Count - 1; index >= 0; index--)
+            {
+                if (_qaTurns[index].Role == "assistant")
+                {
+                    previous = _qaTurns[index];
+                    break;
+                }
+            }
+
+            if (previous is null || previous.Plan.Count == 0)
+            {
+                return "上一轮没有制定计划。";
+            }
+
+            List<AiPlanItem> source = CopyPlanItems(previous.Plan);
+            string text = FormatPlanList(source, "上一轮计划：");
+            if (!copyToCurrent)
+            {
+                return text;
+            }
+
+            lock (_planLock)
+            {
+                _planItems.Clear();
+                foreach (AiPlanItem item in CopyPlanItems(source))
+                {
+                    _planItems.Add(item);
+                }
+            }
+
+            DispatcherQueue.TryEnqueue(SaveProgress);
+            DispatcherQueue.TryEnqueue(RefreshPlanPanel);
+            return text + "\n已把上一轮计划（含完成状态）拷贝一份作为本轮计划。";
+        }
+
+        private string PlanUpdate(IReadOnlyList<AiPlanUpdate> updates)
+        {
+            lock (_planLock)
+            {
+                int changed = 0;
+                var missing = new List<int>();
+                foreach (AiPlanUpdate update in updates)
+                {
+                    AiPlanItem? item = _planItems.FirstOrDefault(entry => entry.Id == update.Id);
+                    if (item is null)
+                    {
+                        missing.Add(update.Id);
+                        continue;
+                    }
+
+                    if (item.Completed != update.Completed)
+                    {
+                        item.Completed = update.Completed;
+                        changed++;
+                    }
+                }
+
+                var builder = new StringBuilder();
+                builder.Append($"已更新 {changed} 项计划状态。");
+                if (missing.Count > 0)
+                {
+                    builder.Append("未找到编号：").Append(string.Join("、", missing)).Append('。');
+                }
+
+                builder.Append('\n').Append(FormatPlanLocked());
+                DispatcherQueue.TryEnqueue(SaveProgress);
+                DispatcherQueue.TryEnqueue(RefreshPlanPanel);
+                return builder.ToString();
+            }
+        }
+
+        private void ApplyPlanPanelLanguage()
+        {
+            PlanTitleText.Text = Localization.T("AiPlanTitle");
+            PlanExpandText.Text = Localization.T("AiPlanTitle");
+            ToolTipService.SetToolTip(PlanCollapseButton, Localization.T("AiPlanCollapseTooltip"));
+            ToolTipService.SetToolTip(PlanExpandButton, Localization.T("AiPlanExpandTooltip"));
+            ToolTipService.SetToolTip(PlanResizeGrip, Localization.T("AiPlanResizeTooltip"));
+        }
+
+        private static Brush PlanThemeBrush(string key, Color fallback)
+        {
+            if (Application.Current.Resources.TryGetValue(key, out object value) && value is Brush brush)
+            {
+                return brush;
+            }
+
+            return new SolidColorBrush(fallback);
+        }
+
+        /// <summary>
+        /// 计划事项状态图标：未完成是灰色点围成的一圈，已完成是绿色圆圈里的对勾。
+        /// </summary>
+        private static FrameworkElement CreatePlanStatusIcon(bool completed)
+        {
+            var grid = new Grid
+            {
+                Width = 16,
+                Height = 16,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 2, 0, 0),
+            };
+
+            if (completed)
+            {
+                var green = new SolidColorBrush(Color.FromArgb(0xFF, 0x2E, 0xAD, 0x5B));
+                grid.Children.Add(new Microsoft.UI.Xaml.Shapes.Ellipse
+                {
+                    Width = 16,
+                    Height = 16,
+                    Stroke = green,
+                    StrokeThickness = 1.6,
+                });
+                grid.Children.Add(new FontIcon
+                {
+                    Glyph = "\uE73E",
+                    FontSize = 8.5,
+                    Foreground = green,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    IsHitTestVisible = false,
+                });
+            }
+            else
+            {
+                Brush grey = PlanThemeBrush(
+                    "TextFillColorTertiaryBrush", Color.FromArgb(0xFF, 0x8A, 0x8A, 0x8A));
+                grid.Children.Add(new Microsoft.UI.Xaml.Shapes.Ellipse
+                {
+                    Width = 16,
+                    Height = 16,
+                    Stroke = grey,
+                    StrokeThickness = 1.8,
+                    StrokeDashArray = new DoubleCollection { 0.01, 2.2 },
+                    StrokeDashCap = PenLineCap.Round,
+                });
+            }
+
+            return grid;
+        }
+
+        /// <summary>生成一条计划事项的显示行：状态图标在左，描述在右。</summary>
+        private FrameworkElement CreatePlanRow(AiPlanItem item)
+        {
+            var row = new Grid { ColumnSpacing = 9 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition
+            {
+                Width = new GridLength(1, GridUnitType.Star),
+            });
+
+            FrameworkElement icon = CreatePlanStatusIcon(item.Completed);
+            Grid.SetColumn(icon, 0);
+            row.Children.Add(icon);
+
+            var text = new TextBlock
+            {
+                Text = item.Title,
+                FontSize = 13,
+                LineHeight = 20,
+                TextWrapping = TextWrapping.Wrap,
+                IsTextSelectionEnabled = true,
+                VerticalAlignment = VerticalAlignment.Top,
+            };
+            if (item.Completed)
+            {
+                text.Opacity = 0.62;
+            }
+
+            Grid.SetColumn(text, 1);
+            row.Children.Add(text);
+            return row;
+        }
+
+        /// <summary>嵌入任务展开框的计划列表块。</summary>
+        private StackPanel CreatePlanListBlock(IReadOnlyList<AiPlanItem> items)
+        {
+            var block = new StackPanel
+            {
+                Spacing = 8,
+                Margin = new Thickness(0, 0, 0, 10),
+            };
+            foreach (AiPlanItem item in items)
+            {
+                block.Children.Add(CreatePlanRow(item));
+            }
+
+            return block;
+        }
+
+        /// <summary>深拷贝一组计划事项，避免不同轮次共用同一个对象。</summary>
+        private static List<AiPlanItem> CopyPlanItems(IEnumerable<AiPlanItem> items) =>
+            items
+                .Where(item => item is not null)
+                .Select(item => new AiPlanItem
+                {
+                    Id = item.Id,
+                    Title = item.Title,
+                    Completed = item.Completed,
+                })
+                .ToList();
+
+        /// <summary>当前计划副本（调用方无需持有 _planLock）。</summary>
+        private List<AiPlanItem> SnapshotPlanItems()
+        {
+            lock (_planLock)
+            {
+                return CopyPlanItems(_planItems);
+            }
+        }
+
+        /// <summary>全部计划事项都已完成时返回计划快照，否则返回空列表。</summary>
+        private List<AiPlanItem> SnapshotCompletedPlan()
+        {
+            lock (_planLock)
+            {
+                if (_planItems.Count == 0 || _planItems.Any(item => !item.Completed))
+                {
+                    return new List<AiPlanItem>();
+                }
+
+                return CopyPlanItems(_planItems);
+            }
+        }
+
+        /// <summary>
+        /// 按当前 _planItems 重建计划浮窗里的列表和完成进度。
+        /// 全部完成时浮窗（包括收起后的展开按钮）消失，计划改放到任务展开框内容的最上面。
+        /// </summary>
+        private void RefreshPlanPanel()
+        {
+            List<AiPlanItem> items = SnapshotPlanItems();
+
+            PlanItemsPanel.Children.Clear();
+            foreach (AiPlanItem item in items)
+            {
+                PlanItemsPanel.Children.Add(CreatePlanRow(item));
+            }
+
+            bool hasPlan = items.Count > 0;
+            int completed = items.Count(item => item.Completed);
+            bool allCompleted = hasPlan && completed == items.Count;
+            bool showFloating = hasPlan && !allCompleted;
+            PlanPanel.Visibility = showFloating && _planPanelExpanded ? Visibility.Visible : Visibility.Collapsed;
+            PlanExpandButton.Visibility = showFloating && !_planPanelExpanded ? Visibility.Visible : Visibility.Collapsed;
+            PlanProgressText.Text = hasPlan
+                ? string.Format(Localization.T("AiPlanProgress"), completed, items.Count)
+                : string.Empty;
+
+            UpdatePlanPanelLayout();
+            UpdateStreamingTracePlan();
+        }
+
+        /// <summary>
+        /// 任务还在运行时：所有计划完成后，把计划列表插到当前任务进行展开框内容的最上面；
+        /// 只要还有未完成事项（或没有计划），就移除嵌入的计划块。
+        /// </summary>
+        private void UpdateStreamingTracePlan()
+        {
+            if (_streamTraceExpander?.Content is not StackPanel trace)
+            {
+                _streamPlanHost = null;
+                return;
+            }
+
+            if (_streamPlanHost is not null)
+            {
+                int oldIndex = trace.Children.IndexOf(_streamPlanHost);
+                if (oldIndex >= 0)
+                {
+                    trace.Children.RemoveAt(oldIndex);
+                }
+
+                _streamPlanHost = null;
+            }
+
+            List<AiPlanItem> completedPlan = SnapshotCompletedPlan();
+            if (completedPlan.Count == 0)
+            {
+                return;
+            }
+
+            StackPanel block = CreatePlanListBlock(completedPlan);
+            trace.Children.Insert(0, block);
+            _streamPlanHost = block;
+        }
+
+        /// <summary>按对话区宽度和当前比例更新计划浮窗宽度，并为消息与回到底部按钮让出位置。</summary>
+        private void UpdatePlanPanelLayout()
+        {
+            double hostWidth = ChatHost.ActualWidth;
+            bool panelVisible = PlanPanel.Visibility == Visibility.Visible;
+
+            if (hostWidth > 0 && panelVisible)
+            {
+                double maxWidth = Math.Max(180, hostWidth * 0.6);
+                double desired = Math.Clamp(_planWidthRatio, 0.18, 0.6) * hostWidth;
+                desired = Math.Clamp(desired, Math.Min(200, maxWidth), maxWidth);
+                PlanPanel.Width = desired;
+            }
+
+            double panelWidth = panelVisible ? PlanPanel.Width : 0;
+            ChatScroll.Padding = new Thickness(12, 12, panelVisible ? panelWidth + 24 : 12, 12);
+            ScrollToBottomButton.Margin = new Thickness(
+                0, 0, panelVisible ? panelWidth + 30 : 20, 16);
+        }
+
+        private void PlanCollapseButton_Click(object sender, RoutedEventArgs e)
+        {
+            _planPanelExpanded = false;
+            AppSettings.AiPlanExpanded = false;
+            AppSettings.Save();
+            RefreshPlanPanel();
+        }
+
+        private void PlanExpandButton_Click(object sender, RoutedEventArgs e)
+        {
+            _planPanelExpanded = true;
+            AppSettings.AiPlanExpanded = true;
+            AppSettings.Save();
+            RefreshPlanPanel();
+        }
+
+        private void PlanResizeGrip_PointerPressed(object sender, PointerRoutedEventArgs e)
+        {
+            if (PlanPanel.Visibility != Visibility.Visible)
+            {
+                return;
+            }
+
+            var point = e.GetCurrentPoint(ChatHost);
+            if (!point.Properties.IsLeftButtonPressed)
+            {
+                return;
+            }
+
+            _planResizing = true;
+            _planResizeStartX = point.Position.X;
+            _planResizeStartWidth = PlanPanel.ActualWidth > 0 ? PlanPanel.ActualWidth : PlanPanel.Width;
+            PlanResizeGrip.CapturePointer(e.Pointer);
+            e.Handled = true;
+        }
+
+        private void PlanResizeGrip_PointerMoved(object sender, PointerRoutedEventArgs e)
+        {
+            if (!_planResizing)
+            {
+                return;
+            }
+
+            double hostWidth = ChatHost.ActualWidth;
+            if (hostWidth <= 0)
+            {
+                return;
+            }
+
+            double pointerX = e.GetCurrentPoint(ChatHost).Position.X;
+            double width = _planResizeStartWidth + (_planResizeStartX - pointerX);
+            double maxWidth = Math.Max(180, hostWidth * 0.6);
+            width = Math.Clamp(width, Math.Min(200, maxWidth), maxWidth);
+            _planWidthRatio = width / hostWidth;
+            UpdatePlanPanelLayout();
+            e.Handled = true;
+        }
+
+        private void PlanResizeGrip_PointerReleased(object sender, PointerRoutedEventArgs e)
+        {
+            if (!_planResizing)
+            {
+                return;
+            }
+
+            _planResizing = false;
+            PlanResizeGrip.ReleasePointerCapture(e.Pointer);
+            AppSettings.AiPlanWidthRatio = _planWidthRatio;
+            AppSettings.Save();
+            e.Handled = true;
+        }
+
+        private void PlanResizeGrip_PointerCaptureLost(object sender, PointerRoutedEventArgs e)
+        {
+            if (!_planResizing)
+            {
+                return;
+            }
+
+            _planResizing = false;
+            AppSettings.AiPlanWidthRatio = _planWidthRatio;
+            AppSettings.Save();
+        }
+
+        /// <summary>回答下方的统计行：本次消耗的 token 总数与金额；最后一轮附带「重新生成」。</summary>
         private FrameworkElement CreateStatsRow(AiChatResult stats, bool isLast)
         {
             var row = new StackPanel
@@ -1680,8 +2440,7 @@ namespace WindowsPowerTools.Pages
             {
                 Text = string.Format(
                     Localization.T("AiStatsLine"),
-                    stats.TokensPerSecond.ToString("0.0", System.Globalization.CultureInfo.CurrentCulture),
-                    stats.CompletionTokens),
+                    stats.TotalTokens),
                 Style = (Style)Resources["AiHintTextStyle"],
                 VerticalAlignment = VerticalAlignment.Center,
             });
@@ -1831,8 +2590,12 @@ namespace WindowsPowerTools.Pages
             _streamThoughtLive = null;
             _thoughtProcessedChars = 0;
             _streamHint = null;
+            _qaWaitSpinner = null;
             _streamStepsPanel = null;
+            _streamPlanHost = null;
             _streamTraceExpander = null;
+            _taskSpinner = null;
+            _taskHeaderText = null;
             _streamNotesPanel = null;
             _agentSteps.Clear();
 
@@ -1860,13 +2623,20 @@ namespace WindowsPowerTools.Pages
                 var stack = new StackPanel { Spacing = 6 };
 
                 bool groupedTrace = !isUser
-                    && _aiMode != AiChatMode.Qa
-                    && (!string.IsNullOrEmpty(turn.Reasoning) || turn.Steps.Count > 0);
+                    && ((_aiMode != AiChatMode.Qa
+                            && (!string.IsNullOrEmpty(turn.Reasoning) || turn.Steps.Count > 0))
+                        || turn.CompletedPlan.Count > 0);
 
                 if (groupedTrace)
                 {
                     // 结束后把思考与工具调用收进同一个折叠框
                     var trace = new StackPanel();
+                    if (turn.CompletedPlan.Count > 0)
+                    {
+                        // 计划全部完成后浮窗收起，计划列表显示在任务展开框内容的最上面
+                        trace.Children.Add(CreatePlanListBlock(turn.CompletedPlan));
+                    }
+
                     if (!string.IsNullOrWhiteSpace(turn.Reasoning))
                     {
                         trace.Children.Add(CreateThoughtItem(turn.Reasoning.Trim()).Root);
@@ -1880,7 +2650,9 @@ namespace WindowsPowerTools.Pages
                     stack.Children.Add(new Expander
                     {
                         Header = string.Format(
-                            Localization.T("AiTaskCompletedHeader"),
+                            Localization.T(turn.NeedsContinue
+                                ? "AiTaskUnfinishedHeader"
+                                : "AiTaskCompletedHeader"),
                             FormatDuration(turn.Duration)),
                         IsExpanded = false,
                         HorizontalContentAlignment = HorizontalAlignment.Stretch,
@@ -1923,7 +2695,10 @@ namespace WindowsPowerTools.Pages
                 }
 
                 var contentPanel = new StackPanel { Spacing = 4 };
-                string displayText = isUser ? turn.DisplayContent : turn.Content;
+                // Agent 任务不展示 AI 直接输出的正文，只展示工具（show_user / tell_user 等）给出的内容
+                string displayText = isUser
+                    ? turn.DisplayContent
+                    : (turn.HideContent ? string.Empty : turn.Content);
                 if (displayText.Length > 0)
                 {
                     MarkdownRenderer.Render(displayText, contentPanel, dark, renderMath: true);
@@ -1939,20 +2714,20 @@ namespace WindowsPowerTools.Pages
                         isLast: turnIndex == _qaTurns.Count - 1));
                 }
 
-                // Agent 任务未调用 finish_task 或异常结束：提供「重试」，从最后一步之后继续
-                if (!isUser && turn.NeedsRetry)
+                // 最后一轮 Agent 任务没有调用 finish_task：显示「继续任务」超链接，从中断处接着跑
+                if (!isUser && turn.NeedsContinue && turnIndex == _qaTurns.Count - 1)
                 {
-                    var retryButton = new Button
+                    var continueLink = new HyperlinkButton
                     {
-                        Content = Localization.T("AiRetryTask"),
+                        Content = Localization.T("AiContinueTask"),
                         Tag = turnIndex,
+                        Padding = new Thickness(0),
                         MinWidth = 0,
-                        Padding = new Thickness(12, 2, 12, 2),
                         HorizontalAlignment = HorizontalAlignment.Left,
                     };
-                    ToolTipService.SetToolTip(retryButton, Localization.T("AiRetryTaskTooltip"));
-                    retryButton.Click += RetryTask_Click;
-                    stack.Children.Add(retryButton);
+                    ToolTipService.SetToolTip(continueLink, Localization.T("AiContinueTaskTooltip"));
+                    continueLink.Click += ContinueTask_Click;
+                    stack.Children.Add(continueLink);
                 }
 
                 bubble.Child = stack;
@@ -2287,6 +3062,54 @@ namespace WindowsPowerTools.Pages
             });
         }
 
+        /// <summary>当前任务用时：首个 token 前不计时；续跑时把之前用时作为基数。</summary>
+        private TimeSpan CurrentTaskDuration()
+        {
+            TimeSpan elapsed = _taskClockRunning
+                ? DateTime.UtcNow - _taskStartedAt
+                : TimeSpan.Zero;
+            TimeSpan total = _taskBaseDuration + elapsed;
+            return total < TimeSpan.Zero ? TimeSpan.Zero : total;
+        }
+
+        /// <summary>首个 token 到达：从 0 开始计时，并把标题从转圈切换为用时。</summary>
+        private void EnsureTaskClockStarted()
+        {
+            if (_taskClockRunning)
+            {
+                return;
+            }
+
+            _taskClockRunning = true;
+            _taskStartedAt = DateTime.UtcNow;
+            StartTaskTimer();
+            UpdateTaskHeader();
+        }
+
+        /// <summary>刷新运行中的任务标题：首字前显示转圈，之后显示已用时。</summary>
+        private void UpdateTaskHeader()
+        {
+            if (_streamTraceExpander is null || _taskHeaderText is null || _taskSpinner is null)
+            {
+                return;
+            }
+
+            if (_taskClockRunning)
+            {
+                _taskSpinner.IsActive = false;
+                _taskSpinner.Visibility = Visibility.Collapsed;
+                _taskHeaderText.Text = string.Format(
+                    Localization.T("AiTaskRunningHeader"),
+                    FormatDuration(CurrentTaskDuration()));
+            }
+            else
+            {
+                _taskSpinner.IsActive = true;
+                _taskSpinner.Visibility = Visibility.Visible;
+                _taskHeaderText.Text = Localization.T("AiTaskStarting");
+            }
+        }
+
         private void StartTaskTimer()
         {
             if (_taskTimer is not null)
@@ -2299,9 +3122,7 @@ namespace WindowsPowerTools.Pages
             {
                 if (_streamTraceExpander is not null && _qaBusy)
                 {
-                    _streamTraceExpander.Header = string.Format(
-                        Localization.T("AiTaskRunningHeader"),
-                        FormatDuration(DateTime.UtcNow - _taskStartedAt));
+                    UpdateTaskHeader();
                 }
             };
             _taskTimer.Start();
@@ -2641,18 +3462,36 @@ namespace WindowsPowerTools.Pages
                     _thoughtProcessedChars = 0;
                     _streamThoughtLive = null;
 
-                    // 运行中显示「任务正在进行 用时」，结束后由历史重绘为已完成的折叠框
+                    // 运行中显示「任务正在进行 用时」；首字返回前显示转圈，不计入用时
+                    _taskSpinner = new ProgressRing
+                    {
+                        Width = 16,
+                        Height = 16,
+                        IsActive = true,
+                        Visibility = Visibility.Visible,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    };
+                    _taskHeaderText = new TextBlock
+                    {
+                        VerticalAlignment = VerticalAlignment.Center,
+                    };
+                    var runningHeader = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        Spacing = 8,
+                    };
+                    runningHeader.Children.Add(_taskSpinner);
+                    runningHeader.Children.Add(_taskHeaderText);
                     _streamTraceExpander = new Expander
                     {
-                        Header = string.Format(
-                            Localization.T("AiTaskRunningHeader"),
-                            FormatDuration(DateTime.UtcNow - _taskStartedAt)),
+                        Header = runningHeader,
                         IsExpanded = true,
                         HorizontalContentAlignment = HorizontalAlignment.Stretch,
                         Content = trace,
                     };
                     stack.Children.Add(_streamTraceExpander);
-                    StartTaskTimer();
+                    UpdateTaskHeader();
+                    UpdateStreamingTracePlan();
 
                     _streamNotesPanel = new StackPanel
                     {
@@ -2667,6 +3506,16 @@ namespace WindowsPowerTools.Pages
                     // Agent 模式的步骤列表：每条操作是独立的折叠块
                     _streamStepsPanel = new StackPanel { Spacing = 6 };
                     stack.Children.Add(_streamStepsPanel);
+
+                    _qaWaitSpinner = new ProgressRing
+                    {
+                        Width = 18,
+                        Height = 18,
+                        IsActive = true,
+                        Visibility = Visibility.Collapsed,
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                    };
+                    stack.Children.Add(_qaWaitSpinner);
                 }
 
                 _streamContent = new StackPanel { Spacing = 4 };
@@ -2715,7 +3564,14 @@ namespace WindowsPowerTools.Pages
                 _streamHint.Visibility = _statusHint.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             }
 
-            if (_streamContent is not null)
+            if (_qaWaitSpinner is not null)
+            {
+                bool waiting = _qaBusy && _streaming.Length == 0 && _reasoning.Length == 0;
+                _qaWaitSpinner.IsActive = waiting;
+                _qaWaitSpinner.Visibility = waiting ? Visibility.Visible : Visibility.Collapsed;
+            }
+
+            if (_streamContent is not null && _aiMode == AiChatMode.Qa)
             {
                 // 流式期间不排版公式（原文显示 $...$），结束后整段重建时再渲染
                 MarkdownRenderer.Render(
@@ -2885,6 +3741,12 @@ namespace WindowsPowerTools.Pages
         {
             _qaTurns.Clear();
             ResetContextCompression();
+            _agentState = null;
+            lock (_planLock)
+            {
+                _planItems.Clear();
+            }
+
             _streaming.Clear();
             _reasoning.Clear();
             _thinking = false;
@@ -2897,6 +3759,7 @@ namespace WindowsPowerTools.Pages
             ScrollToBottomButton.Visibility = Visibility.Collapsed;
 
             RenderConversation();
+            RefreshPlanPanel();
             AppLog.Operation("AI 问答：已新建对话");
         }
 

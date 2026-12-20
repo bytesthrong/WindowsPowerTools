@@ -67,7 +67,7 @@ namespace WindowsPowerTools.Pages
 
             foreach (string path in _paths)
             {
-                if (File.Exists(path))
+                if (File.Exists(path) || Directory.Exists(path))
                 {
                     _existing.Add(path);
                 }
@@ -104,6 +104,12 @@ namespace WindowsPowerTools.Pages
         /// <summary>启动强制删除窗口（必须在界面线程调用）。</summary>
         internal static void Run(IEnumerable<string> paths)
         {
+            // 内核开关关闭时不提供强制删除（菜单项已被移除，这里兜底处理残留的启动请求）
+            if (!AppSettings.KernelEnabled)
+            {
+                return;
+            }
+
             var window = new ForceDeleteWindow(paths);
             window.Activate();
         }
@@ -181,7 +187,7 @@ namespace WindowsPowerTools.Pages
         /// <summary>驱动可用时把强制删除窗口提升到系统工具层级。</summary>
         private void ApplyWindowBand()
         {
-            if (!DriverClient.IsDriverRunning())
+            if (!AppSettings.KernelEnabled || !DriverClient.IsDriverRunning())
             {
                 return;
             }
@@ -310,61 +316,25 @@ namespace WindowsPowerTools.Pages
             {
                 foreach (string path in _existing)
                 {
+                    if (Directory.Exists(path))
+                    {
+                        if (DeleteDirectoryTree(path, failures))
+                        {
+                            deleted.Add(path);
+                            AppLog.Operation($"强制删除目录成功：{path}");
+                        }
+
+                        continue;
+                    }
+
                     if (!File.Exists(path))
                     {
                         continue;
                     }
 
-                    // 只读文件先去掉只读属性，否则 ZwDeleteFile 会失败
-                    try
-                    {
-                        FileAttributes attributes = File.GetAttributes(path);
-                        if ((attributes & FileAttributes.ReadOnly) != 0)
-                        {
-                            File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
-                        }
-                    }
-                    catch
-                    {
-                        // 属性修改失败不阻断，交给删除结果判断
-                    }
-
-                    string? ntPath = FileContextMenuService.TryGetNtPath(path);
-                    if (ntPath is null)
-                    {
-                        failures.Add($"{path}：{Localization.T("ForceDeleteUnsupportedPathText")}");
-                        continue;
-                    }
-
-                    DriverCallState state = DriverClient.ForceDeleteFile(
-                        ntPath, out int closedHandles, out int status, out int stage, out int openMode);
-
-                    if (state == DriverCallState.Success)
+                    if (TryForceDeleteFile(path, failures))
                     {
                         deleted.Add(path);
-                        AppLog.Operation(
-                            $"强制删除成功：{path}（关闭句柄 {closedHandles} 个，打开方式 {openMode}）");
-                        continue;
-                    }
-
-                    AppLog.Error(
-                        $"强制删除失败：{path}，状态 0x{status:X8}，关闭句柄 {closedHandles} 个，阶段 {stage}，打开方式 {openMode}");
-
-                    if (state == DriverCallState.NotLoaded)
-                    {
-                        failures.Add($"{path}：{Localization.T("ForceDeleteDriverNotLoadedText")}");
-                    }
-                    else if (status is 1 or 87)
-                    {
-                        failures.Add($"{path}：{Localization.T("ForceDeleteDriverOutdatedText")}");
-                    }
-                    else if (status == unchecked((int)0xC0000022))
-                    {
-                        failures.Add($"{path}：{Localization.T("ForceDeleteAccessDeniedText")}");
-                    }
-                    else
-                    {
-                        failures.Add($"{path}：{string.Format(Localization.T("ForceDeleteFailedText"), status)}");
                     }
                 }
             });
@@ -384,6 +354,157 @@ namespace WindowsPowerTools.Pages
                 failures.Count == 0
                     ? Localization.T("ForceDeleteSuccessText")
                     : string.Join(Environment.NewLine, failures));
+        }
+
+        /// <summary>强制删除单个文件：去掉只读属性后交给内核关闭句柄并删除。</summary>
+        private static bool TryForceDeleteFile(string path, List<string> failures)
+        {
+            // 只读文件先去掉只读属性，否则内核删除会失败
+            try
+            {
+                FileAttributes attributes = File.GetAttributes(path);
+                if ((attributes & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+                }
+            }
+            catch
+            {
+                // 属性修改失败不阻断，交给删除结果判断
+            }
+
+            string? ntPath = FileContextMenuService.TryGetNtPath(path);
+            if (ntPath is null)
+            {
+                failures.Add($"{path}：{Localization.T("ForceDeleteUnsupportedPathText")}");
+                return false;
+            }
+
+            DriverCallState state = DriverClient.ForceDeleteFile(
+                ntPath, out int closedHandles, out int status, out int stage, out int openMode);
+
+            if (state == DriverCallState.Success)
+            {
+                AppLog.Operation(
+                    $"强制删除成功：{path}（关闭句柄 {closedHandles} 个，打开方式 {openMode}）");
+                return true;
+            }
+
+            AppLog.Error(
+                $"强制删除失败：{path}，状态 0x{status:X8}，关闭句柄 {closedHandles} 个，阶段 {stage}，打开方式 {openMode}");
+
+            if (state == DriverCallState.NotLoaded)
+            {
+                failures.Add($"{path}：{Localization.T("ForceDeleteDriverNotLoadedText")}");
+            }
+            else if (status is 1 or 87)
+            {
+                failures.Add($"{path}：{Localization.T("ForceDeleteDriverOutdatedText")}");
+            }
+            else if (status == unchecked((int)0xC0000022))
+            {
+                failures.Add($"{path}：{Localization.T("ForceDeleteAccessDeniedText")}");
+            }
+            else
+            {
+                failures.Add($"{path}：{string.Format(Localization.T("ForceDeleteFailedText"), status)}");
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 强制删除目录：先递归删除全部文件（内核强制删除），再自底向上删除空目录。
+        /// 有子项没删掉时保留该目录，避免出现「目录还在、内容没了」的半成品状态。
+        /// </summary>
+        private static bool DeleteDirectoryTree(string path, List<string> failures)
+        {
+            bool isLink = false;
+            try
+            {
+                FileAttributes attributes = File.GetAttributes(path);
+                isLink = (attributes & FileAttributes.ReparsePoint) != 0;
+                if ((attributes & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+                }
+            }
+            catch
+            {
+                // 属性读取失败不阻断，交给删除结果判断
+            }
+
+            // 目录联接 / 符号链接只删链接本身，不跟随到目标
+            if (isLink)
+            {
+                return DeleteEmptyDirectory(path, failures);
+            }
+
+            bool ok = true;
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(path))
+                {
+                    if (!TryForceDeleteFile(file, failures))
+                    {
+                        ok = false;
+                    }
+                }
+
+                foreach (string directory in Directory.EnumerateDirectories(path))
+                {
+                    if (!DeleteDirectoryTree(directory, failures))
+                    {
+                        ok = false;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                failures.Add($"{path}：{ex.Message}");
+                return false;
+            }
+
+            if (!ok)
+            {
+                return false;
+            }
+
+            return DeleteEmptyDirectory(path, failures);
+        }
+
+        /// <summary>删除已经清空的目录（交给内核，绕过 Minifilter）。</summary>
+        private static bool DeleteEmptyDirectory(string path, List<string> failures)
+        {
+            string? ntPath = FileContextMenuService.TryGetNtPath(path);
+            if (ntPath is null)
+            {
+                failures.Add($"{path}：{Localization.T("ForceDeleteUnsupportedPathText")}");
+                return false;
+            }
+
+            DriverCallState state = DriverClient.KernelDeleteDirectory(ntPath, out int status);
+            if (state == DriverCallState.Success)
+            {
+                return true;
+            }
+
+            AppLog.Error($"强制删除目录失败：{path}，状态 0x{status:X8}");
+
+            if (state == DriverCallState.NotLoaded)
+            {
+                failures.Add($"{path}：{Localization.T("ForceDeleteDriverNotLoadedText")}");
+            }
+            else if (status is 1 or 87)
+            {
+                failures.Add($"{path}：{Localization.T("ForceDeleteDriverOutdatedText")}");
+            }
+            else
+            {
+                failures.Add($"{path}：{string.Format(Localization.T("ForceDeleteFailedText"), status)}");
+            }
+
+            return false;
         }
     }
 }

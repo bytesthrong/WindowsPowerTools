@@ -14,6 +14,10 @@ namespace WindowsPowerTools.Services
     {
         private const int MaxListEntries = 200;
 
+        private const string KernelDisabledMessage = "内核功能未开启，无法使用内核模式";
+
+        private static bool IsKernelAllowed() => AppSettings.KernelEnabled;
+
         public static string List(string path)
         {
             string full = Path.GetFullPath(path);
@@ -66,6 +70,11 @@ namespace WindowsPowerTools.Services
 
             if (useKernel)
             {
+                if (!IsKernelAllowed())
+                {
+                    return KernelDisabledMessage;
+                }
+
                 if (!DriverClient.IsDriverRunning())
                 {
                     return "内核驱动未运行，无法使用内核模式";
@@ -116,6 +125,11 @@ namespace WindowsPowerTools.Services
             if (sources.Count == 0)
             {
                 return "没有要复制的源路径";
+            }
+
+            if (useKernel && !IsKernelAllowed())
+            {
+                return KernelDisabledMessage;
             }
 
             string destinationRoot = Path.GetFullPath(destination);
@@ -192,6 +206,13 @@ namespace WindowsPowerTools.Services
                 {
                     if (useKernel)
                     {
+                        if (!IsKernelAllowed())
+                        {
+                            failed++;
+                            firstError ??= KernelDisabledMessage;
+                            continue;
+                        }
+
                         if (Directory.Exists(full))
                         {
                             failed++;
@@ -363,6 +384,11 @@ namespace WindowsPowerTools.Services
 
         public static string Unlock(string path)
         {
+            if (!IsKernelAllowed())
+            {
+                return KernelDisabledMessage;
+            }
+
             if (!DriverClient.IsDriverRunning())
             {
                 return "内核驱动未运行";
@@ -388,6 +414,11 @@ namespace WindowsPowerTools.Services
 
         public static string SetProtected(string path, bool protect)
         {
+            if (!IsKernelAllowed())
+            {
+                return KernelDisabledMessage;
+            }
+
             string full = Path.GetFullPath(path);
             if (!File.Exists(full) && !Directory.Exists(full))
             {
@@ -473,6 +504,11 @@ namespace WindowsPowerTools.Services
         {
             if (useKernel)
             {
+                if (!IsKernelAllowed())
+                {
+                    throw new IOException(KernelDisabledMessage);
+                }
+
                 if (!DriverClient.IsDriverRunning())
                 {
                     throw new IOException("内核驱动未运行");
@@ -521,6 +557,12 @@ namespace WindowsPowerTools.Services
 
         private static bool EnsureDirectory(string path, bool useKernel, out string error)
         {
+            if (useKernel && !IsKernelAllowed())
+            {
+                error = KernelDisabledMessage;
+                return false;
+            }
+
             error = string.Empty;
             if (Directory.Exists(path))
             {

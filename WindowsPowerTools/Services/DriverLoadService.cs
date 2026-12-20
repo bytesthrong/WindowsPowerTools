@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿using System;
+using System;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -9,7 +9,7 @@ namespace WindowsPowerTools.Services
 {
     /// <summary>
     /// 驱动加载：把驱动 .sys 注册为内核服务（按需启动）并拉起。
-    /// 仅由设置中的「启动时自动加载驱动」（需开启高级模式）或用户确认后的按需加载调用。
+        /// 仅由设置中的「启动时自动加载驱动」（需开启内核功能）或用户确认后的按需加载调用。
     /// </summary>
     internal static class DriverLoadService
     {
@@ -164,6 +164,7 @@ namespace WindowsPowerTools.Services
                         {
                             // 已由别的进程拉起（或上次异常退出遗留），本进程接手后同样安排看门狗
                             DriverWatchdog.EnsureStarted();
+                            IsolationSyncService.Apply();
                             return LoadState.AlreadyRunning;
                         }
 
@@ -191,6 +192,7 @@ namespace WindowsPowerTools.Services
                     if (startError == ErrorServiceAlreadyRunning)
                     {
                         DriverWatchdog.EnsureStarted();
+                        IsolationSyncService.Apply();
                         return LoadState.AlreadyRunning;
                     }
 
@@ -200,6 +202,9 @@ namespace WindowsPowerTools.Services
                 // 本次真正拉起了驱动：记下来，退出时由本进程负责停掉
                 StartedByThisProcess = true;
                 DriverWatchdog.EnsureStarted();
+
+                // 驱动就绪后把已保存的软件隔离规则重新下发
+                IsolationSyncService.Apply();
                 return LoadState.Success;
             }
             finally

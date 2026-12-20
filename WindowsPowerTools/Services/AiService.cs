@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -109,6 +109,9 @@ namespace WindowsPowerTools.Services
         /// <summary>本次回答输出的 token 数。</summary>
         public int CompletionTokens { get; init; }
 
+        /// <summary>本次请求实际消耗的 token 总数（输入 + 输出）。</summary>
+        public int TotalTokens => PromptTokens + CompletionTokens;
+
         /// <summary>输出阶段的平均速度（token / 秒），无法统计时为 0。</summary>
         public double TokensPerSecond { get; init; }
 
@@ -165,6 +168,32 @@ namespace WindowsPowerTools.Services
         public int Kind { get; }
     }
 
+    /// <summary>任务计划中的一项（随对话文件保存）。</summary>
+    public sealed class AiPlanItem
+    {
+        public int Id { get; set; }
+
+        public string Title { get; set; } = string.Empty;
+
+        public bool Completed { get; set; }
+    }
+
+    /// <summary>一次计划状态更新：事项 Id 与是否完成。</summary>
+    public readonly record struct AiPlanUpdate(int Id, bool Completed);
+
+    /// <summary>可恢复的 Agent 任务状态：保存下来后「继续任务」才能接上中断的位置。</summary>
+    public sealed class AiAgentState
+    {
+        /// <summary>当前任务发给模型的完整消息（首条是 system）。</summary>
+        public JsonArray Messages { get; set; } = new();
+
+        /// <summary>本轮任务是否已经调用过 finish_task。</summary>
+        public bool TaskFinished { get; set; }
+
+        /// <summary>创建任务时使用的模型名（带图片时可能是视觉模型）。</summary>
+        public string ModelName { get; set; } = string.Empty;
+    }
+
     /// <summary>
     /// Agent 模式的界面回调：步骤开始 / 实时输出 / Diff / 停止按钮 / 步骤结束，以及操作审批。
     /// 回调可能来自后台线程，界面实现需要自行切回 UI 线程。
@@ -199,6 +228,24 @@ namespace WindowsPowerTools.Services
         /// 实现需要自行切回 UI 线程（回调可能来自后台线程）。
         /// </summary>
         public Func<Task<bool>>? EnsureDriverAsync { get; init; }
+
+        /// <summary>Agent 任务状态（消息列表 / 是否完成）发生变化，界面据此保存进度。</summary>
+        public Action? StateChanged { get; init; }
+
+        /// <summary>模型通过 tell_user 给用户的最终结论。</summary>
+        public Action<string>? TellUser { get; init; }
+
+        /// <summary>制定计划：传入计划事项，返回给模型的结果文本。</summary>
+        public Func<IReadOnlyList<string>, string>? PlanCreate { get; init; }
+
+        /// <summary>获取当前计划及完成状态，返回给模型的结果文本。</summary>
+        public Func<string>? PlanGet { get; init; }
+
+        /// <summary>更新一个或多个计划事项的完成状态，返回给模型的结果文本。</summary>
+        public Func<IReadOnlyList<AiPlanUpdate>, string>? PlanUpdate { get; init; }
+
+        /// <summary>获取上一轮对话的计划；参数为 true 时同时把上一轮计划拷贝为当前轮计划。</summary>
+        public Func<bool, string>? PlanGetLast { get; init; }
     }
 
     /// <summary>
@@ -370,18 +417,28 @@ namespace WindowsPowerTools.Services
             "5) 不要编造来源、链接或发布时间；只有能确定答案时才直接回答，不要滥用搜索；" +
             "6) 如果多轮搜索后仍无法确认，明确说明不确定或信息不足，不要为了给出答案而编造。" +
             "公式规则：所有数学公式必须用 LaTeX 并加美元符号定界——行内公式用 $...$，独立成行的公式用 $$...$$；" +
-            "不要使用 \\(...\\)、\\[...\\] 或其他定界符，也不要省略美元符号。";
+            "不要使用 \\(...\\)、\\[...\\] 或其他定界符，也不要省略美元符号。" +
+            "需要当前日期、时间或星期时，调用 get_current_time 工具获取，不要凭训练数据猜测。";
 
         /// <summary>Agent 模式的附加系统提示：本地工具用法与安全约束。</summary>
         private const string AgentSystemPrompt =
             "\n你当前处于 Agent 模式，可以使用以下本地工具完成任务：" +
+            "强制要求：" +
+            "A) 本轮对话的全部目标完成后，必须在结束前调用 finish_task，不得省略；只要没有调用 finish_task，就视为本轮任务尚未完成，界面会显示「继续任务」；" +
+            "B) 开始执行前先快速判断：如果预计无法在 5 次工具调用内完成（web_search、web_fetch 不计入这 5 次），必须先调用 create_plan 制定计划，再按计划执行；执行中每完成一个计划事项，立即调用 update_plan_status 只把这一项标记为已完成，再开始下一项；" +
             "1) run_powershell：执行 PowerShell 命令，参数 command（完整命令）、timeout_ms（可选，默认 5000，范围 1000-120000）；" +
             "2) read_file：读取文本文件，参数 path；" +
             "3) write_file：写入文本文件，参数 path 与 content，content 必须是完整的文件内容；" +
-            "4) show_user：向用户展示中间关键步骤或结果，参数 message；" +
-            "5) finish_task：任务全部完成时调用，参数 summary（1~2 句话说明完成情况）。" +
+            "4) show_user：向用户展示中间关键步骤或进度，参数 message；" +
+            "5) tell_user：向用户展示最终结论，参数 message。用户的界面看不到你的思考过程、工具调用、工具输出和直接输出的正文，只有 show_user / tell_user 展示的内容用户才能看到，所以任务结论必须用 tell_user 告诉用户；" +
+            "6) finish_task：任务全部完成时调用，参数 summary（1~2 句话说明完成情况）。" +
             "这是任务结束的唯一标志：只有确认目标已达成（或确实无法继续、需向用户说明原因）时才调用，" +
-            "未调用 finish_task 视为任务尚未结束。" +
+            "调用后本轮任务即标记为完成；未调用 finish_task 视为任务尚未结束，界面会提供「继续任务」；" +
+            "7) create_plan：制定任务计划，参数 items（按顺序列出计划事项的字符串数组），会替换当前计划；" +
+            "8) get_plan：获取当前对话保存的计划事项和每项完成状态，无参数；" +
+            "9) update_plan_status：更新一个或多个计划事项的完成状态，参数 updates（数组，每项为 {\"id\": 计划事项编号, \"completed\": true/false}）；" +
+            "10) get_current_time：获取当前本地时间、时区和 UTC 时间，无参数；" +
+            "11) get_last_plan：获取上一轮对话保存的计划事项及每项完成状态；可选 continue（布尔），传 true 时把上一轮计划连完成状态拷贝一份作为本轮计划（会替换本轮当前计划）；" +
             "Agent 规则：" +
             "0) 每完成一个关键阶段、得到重要结果或即将执行耗时操作时，调用 show_user 用 1~2 句话告知用户；" +
             "1) 修改已有文件前，先用 read_file 读取原内容，确认后再用 write_file 写入完整的新内容；" +
@@ -389,12 +446,18 @@ namespace WindowsPowerTools.Services
             "3) 命令默认超时 5 秒，预计耗时更长时必须显式设置 timeout_ms；" +
             "4) 在「询问批准」模式下，用户会看到命令 / Diff 并决定是否允许；用户拒绝后不要重复同样的操作，应改用其他方式或先向用户说明；" +
             "5) 不要执行破坏性操作（删除系统文件、修改系统设置、结束系统关键进程），除非用户明确要求；" +
-            "6) 完成后用简短中文总结实际做了哪些操作，并调用 finish_task 结束任务；" +
-            "7) 每次回答任务前先确认是否已经完成全部目标；完成后必须调用 finish_task，不要省略。";
+            "6) 任务完成后先用 tell_user 告诉用户最终结论（简短中文说明实际做了哪些操作、结果如何），再调用 finish_task 结束任务；" +
+            "7) 每次回答任务前先确认是否已经完成全部目标；完成后必须调用 finish_task，不要省略；" +
+            "8) 多步骤任务、或预计超过 5 次工具调用（不含 web_search、web_fetch）的任务，必须先调用 create_plan 制定计划再动手；每完成一个计划事项就立即调用 update_plan_status，只更新刚完成的这一项为已完成，再开始下一项，不要攒到最后一起更新；不确定进度或继续任务时先用 get_plan 查看本轮计划；新一轮如果要接着上一轮的计划继续，先用 get_last_plan 查看上一轮计划及完成度，需要沿用就传 continue=true 拷贝一份作为本轮计划；每轮对话的计划单独保存；" +
+            "9) 需要知道当前日期、时间或星期时调用 get_current_time，不要凭记忆猜测。";
 
-        /// <summary>高级模式（设置中开启）下的内核驱动工具提示。</summary>
+        /// <summary>继续未完成任务时追加的提示，避免模型在上一轮回答后不知道该干什么。</summary>
+        private const string AgentContinuePrompt =
+            "（系统提示）上一轮任务尚未结束。请从中断的地方继续完成剩余工作；如果已经完成，请先用 tell_user 向用户说明结论，再调用 finish_task。";
+
+        /// <summary>内核功能（设置中开启）下的内核驱动工具提示。</summary>
         private const string AgentDriverPrompt =
-            "\n高级模式已开启：你还可以使用内核驱动工具（调用前会请用户确认加载驱动）：" +
+            "\n内核功能已开启：你还可以使用内核驱动工具（调用前会请用户确认加载驱动）：" +
             "1) driver_terminate_process：用内核结束进程，参数 pid、method（0=ZwTerminateProcess，1=PsTerminateProcess，2=PspTerminateProcess，默认 0）；" +
             "2) driver_set_frozen：冻结 / 解冻进程，参数 pid、freeze（true 冻结，false 解冻）；" +
             "3) driver_set_protected：保护 / 取消保护进程（Ob 回调），参数 pid、protect（true 保护，false 取消）；" +
@@ -422,8 +485,8 @@ namespace WindowsPowerTools.Services
 
             string prompt = QaSystemPrompt + AgentSystemPrompt;
 
-            // 驱动工具仅在高级模式下声明，避免模型调用不可用的工具
-            if (AppSettings.AdvancedMode)
+            // 驱动工具仅在内核功能开启时声明，避免模型调用不可用的工具
+            if (AppSettings.KernelEnabled)
             {
                 prompt += AgentDriverPrompt;
             }
@@ -488,7 +551,9 @@ namespace WindowsPowerTools.Services
             Action<string>? onReasoning,
             Action<string>? onTool,
             AiAgentCallbacks? agent = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            AiAgentState? agentState = null,
+            Action? onFirstToken = null)
         {
             string key = RequireKey();
             var messages = new JsonArray { Message("system", BuildSystemPrompt(agent)) };
@@ -519,9 +584,71 @@ namespace WindowsPowerTools.Services
             }
 
             string model = imageFileIds is { Count: > 0 } ? VisionModel : Model;
+            if (agentState is not null)
+            {
+                agentState.Messages = messages;
+                agentState.TaskFinished = false;
+                agentState.ModelName = model;
+            }
+
             StreamOutcome outcome = await ChatStreamAsync(
                 key, messages, model, useTools: true, onDelta, onReasoning, onTool,
-                agent, cancellationToken);
+                agent, cancellationToken, agentState, onFirstToken);
+            return new AiChatResult
+            {
+                Text = outcome.Text.Trim(),
+                PromptTokens = outcome.PromptTokens,
+                PromptCacheHitTokens = outcome.PromptCacheHitTokens,
+                PromptCacheMissTokens = outcome.PromptCacheMissTokens,
+                CompletionTokens = outcome.CompletionTokens,
+                TokensPerSecond = outcome.TokensPerSecond,
+                TaskFinished = outcome.TaskFinished,
+            };
+        }
+
+        /// <summary>
+        /// 继续上次被停止的 Agent 任务：沿用已保存的模型消息，处理待执行 / 被终止的工具调用后继续循环。
+        /// </summary>
+        public static async Task<AiChatResult> ContinueAgentAsync(
+            AiAgentState agentState,
+            Action<string>? onDelta,
+            Action<string>? onReasoning,
+            Action<string>? onTool,
+            AiAgentCallbacks agent,
+            CancellationToken cancellationToken = default,
+            Action? onFirstToken = null)
+        {
+            string key = RequireKey();
+            if (agentState.Messages.Count == 0)
+            {
+                throw new InvalidOperationException("没有可继续的任务状态");
+            }
+
+            JsonArray messages = agentState.Messages;
+            JsonObject systemMessage = Message("system", BuildSystemPrompt(agent));
+            if (messages[0] is JsonObject first && GetNodeText(first["role"]) == "system")
+            {
+                messages[0] = systemMessage;
+            }
+            else
+            {
+                messages.Insert(0, systemMessage);
+            }
+
+            // 上一轮是普通助手正文（没有待执行工具）却没调用 finish_task：补一句提示后重新进入循环
+            if (messages.Count > 1
+                && messages[messages.Count - 1] is JsonObject last
+                && GetNodeText(last["role"]) == "assistant"
+                && last["tool_calls"] is not JsonArray { Count: > 0 })
+            {
+                messages.Add(Message("user", AgentContinuePrompt));
+                NotifyStateChanged(agent);
+            }
+
+            string model = string.IsNullOrEmpty(agentState.ModelName) ? Model : agentState.ModelName;
+            StreamOutcome outcome = await ChatStreamAsync(
+                key, messages, model, useTools: true, onDelta, onReasoning, onTool,
+                agent, cancellationToken, agentState, onFirstToken);
             return new AiChatResult
             {
                 Text = outcome.Text.Trim(),
@@ -928,13 +1055,22 @@ namespace WindowsPowerTools.Services
             Action<string>? onReasoning,
             Action<string>? onTool,
             AiAgentCallbacks? agent = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            AiAgentState? agentState = null,
+            Action? onFirstToken = null)
         {
             // 三种模式都不限制工具调用与联网查询次数，由模型自行决定何时结束
             bool agentMode = agent is { Mode: not AiChatMode.Qa };
+            // 对话模式温度 0.5，Agent 模式 0.2；上下文压缩等非对话请求保持低温度
+            double temperature = agentMode || (!useTools && agent is null) ? 0.2 : 0.5;
+
+            if (agentMode && agentState is null)
+            {
+                agentState = new AiAgentState { Messages = messages };
+            }
 
             // Agent 模式的任务完成标志：模型调用 finish_task 后置位（问答模式视为已完成）
-            bool taskFinished = !agentMode;
+            bool taskFinished = agentState?.TaskFinished ?? !agentMode;
 
             // 一轮对话可能包含多次“工具调用 → 再请求”，用量与消耗需要累加
             int totalPromptTokens = 0;
@@ -942,15 +1078,29 @@ namespace WindowsPowerTools.Services
             int totalCacheMissTokens = 0;
             int totalCompletionTokens = 0;
 
+            // 继续任务：上一条助手消息带着还没执行的工具调用时，先补执行它们再进入模型请求循环
+            if (agentMode && agentState is not null)
+            {
+                List<ToolCallBuffer>? pending = GetPendingToolCalls(messages);
+                if (pending is not null)
+                {
+                    await ExecuteToolCallsAsync(
+                        key, pending, messages, onTool, agent!, agentState, cancellationToken);
+                    taskFinished = agentState.TaskFinished;
+                }
+            }
+
             for (int round = 0; ; round++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                // 接口没带 usage 时，用本轮实际发出的全部消息粗略估算输入 token
+                int roundPromptEstimate = EstimateMessagesTokens(messages);
 
                 var payload = new JsonObject
                 {
                     ["model"] = model,
                     ["messages"] = messages.DeepClone(),
-                    ["temperature"] = 0.2,
+                    ["temperature"] = temperature,
                     ["stream"] = true,
                     // 让流末尾带回 usage（token 用量），用于显示输出统计
                     ["stream_options"] = new JsonObject { ["include_usage"] = true },
@@ -1055,6 +1205,7 @@ namespace WindowsPowerTools.Services
                     string piece = GetNodeText(delta["content"]);
                     if (piece.Length > 0)
                     {
+                        onFirstToken?.Invoke();
                         if (!firstDelta)
                         {
                             firstDelta = true;
@@ -1074,12 +1225,14 @@ namespace WindowsPowerTools.Services
 
                     if (reasoningPiece.Length > 0)
                     {
+                        onFirstToken?.Invoke();
                         reasoningText.Append(reasoningPiece);
                         onReasoning?.Invoke(reasoningPiece);
                     }
 
                     if (delta["tool_calls"] is JsonArray calls)
                     {
+                        onFirstToken?.Invoke();
                         foreach (JsonNode? call in calls)
                         {
                             if (call is null)
@@ -1103,10 +1256,20 @@ namespace WindowsPowerTools.Services
 
                 generation.Stop();
 
-                totalPromptTokens += promptTokens;
+                // 没有返回 usage 时也按全文估算：输入包含本轮发出的全部上下文消息，
+                // 输出包含正文、思考以及工具调用的参数
+                int roundCompletionEstimate =
+                    EstimateTokens(content.ToString()) + EstimateTokens(reasoningText.ToString());
+                foreach (ToolCallBuffer toolBuffer in toolCalls.Values)
+                {
+                    roundCompletionEstimate += EstimateTokens(
+                        (toolBuffer.Name ?? string.Empty) + toolBuffer.Arguments.ToString());
+                }
+
+                totalPromptTokens += promptTokens > 0 ? promptTokens : roundPromptEstimate;
                 totalCacheHitTokens += promptCacheHitTokens;
                 totalCacheMissTokens += promptCacheMissTokens;
-                totalCompletionTokens += completionTokens;
+                totalCompletionTokens += completionTokens > 0 ? completionTokens : roundCompletionEstimate;
 
                 // 调试日志：记录本轮模型的推理过程与输出全文
                 if (AppSettings.IsDebugLogging)
@@ -1130,6 +1293,11 @@ namespace WindowsPowerTools.Services
 
                     foreach (ToolCallBuffer buffer in toolCalls.Values)
                     {
+                        if (string.IsNullOrEmpty(buffer.Id))
+                        {
+                            buffer.Id = Guid.NewGuid().ToString("N");
+                        }
+
                         callsArray.Add(new JsonObject
                         {
                             ["id"] = buffer.Id ?? string.Empty,
@@ -1144,52 +1312,18 @@ namespace WindowsPowerTools.Services
 
                     assistant["tool_calls"] = callsArray;
                     messages.Add(assistant);
-
-                    foreach (ToolCallBuffer buffer in toolCalls.Values)
+                    NotifyStateChanged(agent);
+                    await ExecuteToolCallsAsync(
+                        key,
+                        toolCalls.Values.ToList(),
+                        messages,
+                        onTool,
+                        agent!,
+                        agentState,
+                        cancellationToken);
+                    if (agentState is not null)
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        string toolArgs = buffer.Arguments.ToString();
-                        string toolName = buffer.Name ?? string.Empty;
-                        string callId = string.IsNullOrEmpty(buffer.Id)
-                            ? Guid.NewGuid().ToString("N")
-                            : buffer.Id;
-                        bool isAgentTool = agentMode && IsAgentTool(toolName);
-
-                        if (!isAgentTool)
-                        {
-                            onTool?.Invoke(BuildToolHint(toolName, toolArgs));
-                        }
-
-                        if (AppSettings.IsDebugLogging)
-                        {
-                            AppLog.Debug($"AI 工具调用（{toolName}）：{toolArgs}");
-                        }
-
-                        string toolResult;
-                        if (isAgentTool)
-                        {
-                            toolResult = await RunAgentToolAsync(toolName, toolArgs, callId, agent!);
-                            if (toolName == "finish_task")
-                            {
-                                taskFinished = true;
-                            }
-                        }
-                        else
-                        {
-                            toolResult = await RunToolAsync(key, toolName, toolArgs);
-                        }
-
-                        messages.Add(new JsonObject
-                        {
-                            ["role"] = "tool",
-                            ["tool_call_id"] = buffer.Id ?? string.Empty,
-                            ["content"] = toolResult,
-                        });
-
-                        if (AppSettings.IsDebugLogging)
-                        {
-                            AppLog.Debug($"AI 工具结果（{toolName}）：{toolResult}");
-                        }
+                        taskFinished = agentState.TaskFinished;
                     }
 
                     continue;
@@ -1197,6 +1331,19 @@ namespace WindowsPowerTools.Services
 
                 string answer = content.ToString();
                 messages.Add(Message("assistant", answer));
+                if (agentMode && !taskFinished)
+                {
+                    // AI 已经给出最终回答，且本轮没有需要执行的工具调用：自动视为调用了 finish_task
+                    taskFinished = true;
+                    AppLog.Operation("AI 回答结束且无工具调用：自动调用 finish_task 标记本轮完成");
+                }
+
+                if (agentState is not null)
+                {
+                    agentState.TaskFinished = taskFinished;
+                }
+
+                NotifyStateChanged(agent);
 
                 // 接口没给 usage 时按字符粗略估算，保证统计信息可用
                 int tokens = totalCompletionTokens > 0
@@ -1207,7 +1354,7 @@ namespace WindowsPowerTools.Services
 
                 if (AppSettings.IsDebugLogging)
                 {
-                    AppLog.Debug($"AI 用量：prompt={promptTokens}, completion={tokens}, 输出用时={seconds:0.00}s, 速度={speed:0.0} tok/s");
+                    AppLog.Debug($"AI 用量：prompt={totalPromptTokens}, completion={totalCompletionTokens}, 合计={totalPromptTokens + totalCompletionTokens}, 输出用时={seconds:0.00}s, 速度={speed:0.0} tok/s");
                 }
 
                 return new StreamOutcome(
@@ -1218,6 +1365,206 @@ namespace WindowsPowerTools.Services
                     tokens,
                     speed,
                     taskFinished);
+            }
+        }
+
+        /// <summary>通知界面保存 Agent 任务状态；回调失败不影响任务本身。</summary>
+        private static void NotifyStateChanged(AiAgentCallbacks? agent)
+        {
+            try
+            {
+                agent?.StateChanged?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("AI 任务状态保存回调失败", ex);
+            }
+        }
+
+        /// <summary>
+        /// 找出最后一条助手消息里尚未得到结果的工具调用（继续任务时据此决定是补执行还是继续请求）。
+        /// </summary>
+        private static List<ToolCallBuffer>? GetPendingToolCalls(JsonArray messages)
+        {
+            for (int index = messages.Count - 1; index >= 0; index--)
+            {
+                if (messages[index] is not JsonObject message)
+                {
+                    continue;
+                }
+
+                string role = GetNodeText(message["role"]);
+                if (role == "tool")
+                {
+                    continue;
+                }
+
+                if (role != "assistant"
+                    || message["tool_calls"] is not JsonArray calls
+                    || calls.Count == 0)
+                {
+                    return null;
+                }
+
+                var replied = new HashSet<string>(StringComparer.Ordinal);
+                for (int next = index + 1; next < messages.Count; next++)
+                {
+                    if (messages[next] is JsonObject reply
+                        && GetNodeText(reply["role"]) == "tool")
+                    {
+                        string repliedId = GetNodeText(reply["tool_call_id"]);
+                        if (repliedId.Length > 0)
+                        {
+                            replied.Add(repliedId);
+                        }
+                    }
+                }
+
+                var pending = new List<ToolCallBuffer>();
+                foreach (JsonNode? item in calls)
+                {
+                    if (item is not JsonObject call)
+                    {
+                        continue;
+                    }
+
+                    string callId = GetNodeText(call["id"]);
+                    if (callId.Length == 0 || replied.Contains(callId))
+                    {
+                        continue;
+                    }
+
+                    var buffer = new ToolCallBuffer
+                    {
+                        Id = callId,
+                        Name = GetNodeText(call["function"]?["name"]),
+                    };
+                    buffer.Arguments.Append(GetNodeText(call["function"]?["arguments"]));
+                    pending.Add(buffer);
+                }
+
+                return pending.Count > 0 ? pending : null;
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// 依次执行一批工具调用并把结果追加到消息列表。用户停止时：
+        /// 命令先杀进程（杀不掉就等它退出）并记录 terminated；同批剩余未执行的调用也补上终止结果。
+        /// </summary>
+        private static async Task ExecuteToolCallsAsync(
+            string key,
+            List<ToolCallBuffer> toolCalls,
+            JsonArray messages,
+            Action<string>? onTool,
+            AiAgentCallbacks agent,
+            AiAgentState? agentState,
+            CancellationToken cancellationToken)
+        {
+            bool agentMode = agent.Mode != AiChatMode.Qa;
+            for (int position = 0; position < toolCalls.Count; position++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                ToolCallBuffer buffer = toolCalls[position];
+                string toolName = buffer.Name ?? string.Empty;
+                string toolArgs = buffer.Arguments.ToString();
+                string callId = string.IsNullOrEmpty(buffer.Id)
+                    ? Guid.NewGuid().ToString("N")
+                    : buffer.Id;
+                buffer.Id = callId;
+                bool isAgentTool = agentMode && IsAgentTool(toolName);
+
+                if (!isAgentTool && toolName is "web_search" or "web_fetch")
+                {
+                    onTool?.Invoke(BuildToolHint(toolName, toolArgs));
+                }
+
+                if (AppSettings.IsDebugLogging)
+                {
+                    AppLog.Debug($"AI 工具调用（{toolName}）：{toolArgs}");
+                }
+
+                string toolResult;
+                if (isAgentTool)
+                {
+                    toolResult = await RunAgentToolAsync(
+                        toolName, toolArgs, callId, agent, cancellationToken);
+                    if (toolName == "finish_task" && agentState is not null)
+                    {
+                        agentState.TaskFinished = true;
+                    }
+                }
+                else
+                {
+                    toolResult = await RunToolAsync(key, toolName, toolArgs);
+                }
+
+                bool taskCancelled = cancellationToken.IsCancellationRequested;
+                // 主停止键取消任务，或命令步骤自己的停止按钮，都算被用户终止
+                bool markedStopped = toolName == "run_powershell"
+                    && toolResult.StartsWith(AgentPowerShellStoppedPrefix, StringComparison.Ordinal);
+                bool commandTerminated = toolName == "run_powershell"
+                    && (taskCancelled || markedStopped);
+                if (markedStopped)
+                {
+                    toolResult = toolResult[AgentPowerShellStoppedPrefix.Length..];
+                }
+
+                if (commandTerminated)
+                {
+                    var terminatedPayload = new JsonObject
+                    {
+                        ["terminated"] = true,
+                        ["message"] = "命令执行被用户终止：已尝试结束进程，杀不掉时已等待它退出。",
+                        ["output"] = toolResult,
+                    };
+                    toolResult = terminatedPayload.ToJsonString();
+                }
+
+                messages.Add(new JsonObject
+                {
+                    ["role"] = "tool",
+                    ["tool_call_id"] = callId,
+                    ["content"] = toolResult,
+                });
+
+                if (AppSettings.IsDebugLogging)
+                {
+                    AppLog.Debug($"AI 工具结果（{toolName}）：{toolResult}");
+                }
+
+                if (commandTerminated && taskCancelled)
+                {
+                    // 同一条助手消息里排在后面、还没来得及执行的工具也补上终止结果，
+                    // 这样工具调用与结果成对，继续任务时可以直接重新请求模型
+                    for (int rest = position + 1; rest < toolCalls.Count; rest++)
+                    {
+                        ToolCallBuffer skipped = toolCalls[rest];
+                        string skippedId = string.IsNullOrEmpty(skipped.Id)
+                            ? Guid.NewGuid().ToString("N")
+                            : skipped.Id;
+                        skipped.Id = skippedId;
+                        var skippedPayload = new JsonObject
+                        {
+                            ["terminated"] = true,
+                            ["executed"] = false,
+                            ["message"] = "任务被用户停止，此工具尚未执行。",
+                        };
+                        messages.Add(new JsonObject
+                        {
+                            ["role"] = "tool",
+                            ["tool_call_id"] = skippedId,
+                            ["content"] = skippedPayload.ToJsonString(),
+                        });
+                    }
+
+                    NotifyStateChanged(agent);
+                    throw new OperationCanceledException(cancellationToken);
+                }
+
+                NotifyStateChanged(agent);
+                cancellationToken.ThrowIfCancellationRequested();
             }
         }
 
@@ -1239,6 +1586,66 @@ namespace WindowsPowerTools.Services
             }
 
             return (int)Math.Round(cjk * 0.6 + other / 4.0);
+        }
+
+        /// <summary>估算一轮请求的输入 token：按实际发出的全部消息（含系统提示、工具调用与结果）统计。</summary>
+        private static int EstimateMessagesTokens(JsonArray messages)
+        {
+            int total = 0;
+            foreach (JsonNode? node in messages)
+            {
+                if (node is not JsonObject message)
+                {
+                    continue;
+                }
+
+                total += EstimateTokens(GetNodeText(message["role"]));
+                if (message["content"] is JsonArray parts)
+                {
+                    foreach (JsonNode? part in parts)
+                    {
+                        if (part is JsonObject block)
+                        {
+                            total += EstimateTokens(GetNodeText(block["text"]));
+                            if (GetNodeText(block["file_id"]).Length > 0)
+                            {
+                                // 图片没有文本可估，按一个较小的固定值近似
+                                total += 256;
+                            }
+                        }
+                        else
+                        {
+                            total += EstimateTokens(GetNodeText(part));
+                        }
+                    }
+                }
+                else
+                {
+                    total += EstimateTokens(GetNodeText(message["content"]));
+                }
+
+                if (message["reasoning_content"] is not null)
+                {
+                    total += EstimateTokens(GetNodeText(message["reasoning_content"]));
+                }
+
+                if (message["tool_calls"] is JsonArray calls)
+                {
+                    foreach (JsonNode? call in calls)
+                    {
+                        if (call is not JsonObject callObject)
+                        {
+                            continue;
+                        }
+
+                        total += EstimateTokens(GetNodeText(callObject["id"]));
+                        total += EstimateTokens(GetNodeText(callObject["function"]?["name"]));
+                        total += EstimateTokens(GetNodeText(callObject["function"]?["arguments"]));
+                    }
+                }
+            }
+
+            return total;
         }
 
         /// <summary>流式返回中按 index 累积的工具调用。</summary>
@@ -1309,8 +1716,12 @@ namespace WindowsPowerTools.Services
 
         private const int AgentOutputLimit = 20000;
 
+        /// <summary>PowerShell 被用户停止时在结果前加的标记，仅内部用来判断是否带 terminated 属性。</summary>
+        private const string AgentPowerShellStoppedPrefix = "[WPT_POWERSHELL_STOPPED]\n";
+
         private static bool IsAgentTool(string name) =>
-            name is "run_powershell" or "read_file" or "write_file" or "show_user" or "finish_task"
+            name is "run_powershell" or "read_file" or "write_file" or "show_user" or "tell_user"
+                or "finish_task" or "create_plan" or "get_plan" or "get_last_plan" or "update_plan_status"
                 or "file_list" or "file_create" or "file_copy" or "file_delete"
                 or "file_rename" or "file_compress" or "file_extract"
                 or "file_unlock" or "file_protect" or "file_list_streams"
@@ -1320,7 +1731,8 @@ namespace WindowsPowerTools.Services
                 or "driver_call";
 
         private static async Task<string> RunAgentToolAsync(
-            string name, string arguments, string callId, AiAgentCallbacks agent)
+            string name, string arguments, string callId, AiAgentCallbacks agent,
+            CancellationToken cancellationToken = default)
         {
             JsonNode? args;
             try
@@ -1359,6 +1771,122 @@ namespace WindowsPowerTools.Services
                         return "任务完成标志已记录。";
                     }
 
+                    case "tell_user":
+                    {
+                        string message = GetNodeText(args?["message"]).Trim();
+                        if (message.Length == 0)
+                        {
+                            return "message 不能为空";
+                        }
+
+                        (agent.TellUser ?? agent.ShowUser)?.Invoke(message);
+                        return "已向用户展示该结论。";
+                    }
+
+                    case "create_plan":
+                    {
+                        if (agent.PlanCreate is null)
+                        {
+                            return "当前环境不支持计划工具。";
+                        }
+
+                        var items = new List<string>();
+                        if (args?["items"] is JsonArray itemArray)
+                        {
+                            foreach (JsonNode? item in itemArray)
+                            {
+                                string text = item is JsonObject itemObject
+                                    ? GetNodeText(itemObject["title"] ?? itemObject["text"]).Trim()
+                                    : GetNodeText(item).Trim();
+                                if (text.Length > 0)
+                                {
+                                    items.Add(text);
+                                }
+                            }
+                        }
+
+                        return items.Count == 0
+                            ? "items 不能为空，请提供至少一个计划事项。"
+                            : agent.PlanCreate(items);
+                    }
+
+                    case "get_plan":
+                        return agent.PlanGet is null
+                            ? "当前环境不支持计划工具。"
+                            : agent.PlanGet();
+
+                    case "get_last_plan":
+                    {
+                        if (agent.PlanGetLast is null)
+                        {
+                            return "当前环境不支持计划工具。";
+                        }
+
+                        return agent.PlanGetLast(ParseBool(args, "continue", false));
+                    }
+
+                    case "update_plan_status":
+                    {
+                        if (agent.PlanUpdate is null)
+                        {
+                            return "当前环境不支持计划工具。";
+                        }
+
+                        var updates = new List<AiPlanUpdate>();
+                        if (args?["updates"] is JsonArray updateArray)
+                        {
+                            foreach (JsonNode? item in updateArray)
+                            {
+                                if (item is not JsonObject update)
+                                {
+                                    continue;
+                                }
+
+                                int id;
+                                if (update["id"] is JsonValue idValue
+                                    && idValue.TryGetValue(out int parsedId))
+                                {
+                                    id = parsedId;
+                                }
+                                else
+                                {
+                                    int.TryParse(GetNodeText(update["id"]), out id);
+                                }
+
+                                bool completed;
+                                if (update["completed"] is JsonValue completedValue
+                                    && completedValue.TryGetValue(out bool parsedCompleted))
+                                {
+                                    completed = parsedCompleted;
+                                }
+                                else
+                                {
+                                    bool.TryParse(GetNodeText(update["completed"]), out completed);
+                                }
+
+                                if (id > 0)
+                                {
+                                    updates.Add(new AiPlanUpdate(id, completed));
+                                }
+                            }
+                        }
+
+                        // 兼容只更新一个事项时直接传 id / completed 的写法
+                        if (updates.Count == 0 && args?["id"] is not null)
+                        {
+                            int.TryParse(GetNodeText(args["id"]), out int singleId);
+                            bool.TryParse(GetNodeText(args["completed"]), out bool singleCompleted);
+                            if (singleId > 0)
+                            {
+                                updates.Add(new AiPlanUpdate(singleId, singleCompleted));
+                            }
+                        }
+
+                        return updates.Count == 0
+                            ? "updates 不能为空，请提供要更新的计划事项（id 与 completed）。"
+                            : agent.PlanUpdate(updates);
+                    }
+
                     case "read_file":
                         return await RunReadFileAsync(callId, GetNodeText(args?["path"]).Trim(), agent);
 
@@ -1374,7 +1902,8 @@ namespace WindowsPowerTools.Services
                             callId,
                             GetNodeText(args?["command"]),
                             ParseTimeout(args),
-                            agent);
+                            agent,
+                            cancellationToken);
 
                     case "file_list":
                         return await RunFileListAsync(
@@ -1505,7 +2034,7 @@ namespace WindowsPowerTools.Services
         }
 
         // ------------------------------------------------------------------
-        // 内核驱动工具（仅高级模式可用）
+            // 内核驱动工具（仅内核功能开启时可用）
         // ------------------------------------------------------------------
 
         /// <summary>解析进程 ID，非法时返回 0。</summary>
@@ -1604,10 +2133,10 @@ namespace WindowsPowerTools.Services
             };
         }
 
-        /// <summary>驱动前置检查：高级模式 + 驱动运行中；未加载时请界面提示用户加载。</summary>
+        /// <summary>驱动前置检查：内核开关开启 + 驱动运行中；未加载时请界面提示用户加载。</summary>
         private static async Task<string?> PrepareDriverAsync(AiAgentCallbacks agent)
         {
-            if (!AppSettings.AdvancedMode)
+            if (!AppSettings.KernelEnabled)
             {
                 return Localization.T("AiDriverAdvancedRequired");
             }
@@ -2347,6 +2876,14 @@ namespace WindowsPowerTools.Services
                 "read",
                 string.Format(Localization.T("AiMemoryRegionsHeader"), pid));
 
+            string? error = await PrepareDriverAsync(agent);
+            if (error is not null)
+            {
+                SafeStepOutput(agent, callId, error);
+                SafeStepFinished(agent, callId, false);
+                return error;
+            }
+
             (bool success, List<MemoryRegion> regions, int code) = await Task.Run(() =>
             {
                 bool ok = ProcessMemoryService.Enumerate(
@@ -2932,7 +3469,8 @@ namespace WindowsPowerTools.Services
 
         /// <summary>run_powershell：实时合并 stdout / stderr、支持停止按钮与 AI 指定超时。</summary>
         private static async Task<string> RunPowerShellAsync(
-            string callId, string command, int timeoutMs, AiAgentCallbacks agent)
+            string callId, string command, int timeoutMs, AiAgentCallbacks agent,
+            CancellationToken cancellationToken = default)
         {
             command ??= string.Empty;
             SafeStepStarted(
@@ -2962,6 +3500,7 @@ namespace WindowsPowerTools.Services
             var gate = new object();
             bool timedOut = false;
             bool stopped = false;
+            bool taskStopped = false;
 
             void Append(string? line)
             {
@@ -3011,15 +3550,38 @@ namespace WindowsPowerTools.Services
                     KillProcessTree(process);
                 });
 
-                bool exited = await Task.Run(() => process.WaitForExit(timeoutMs));
-                if (!exited)
+                using CancellationTokenRegistration cancellationRegistration = cancellationToken.Register(() =>
                 {
-                    timedOut = true;
+                    taskStopped = true;
+                    stopped = true;
                     KillProcessTree(process);
-                    process.WaitForExit(3000);
+                });
+
+                Task waitTask = process.WaitForExitAsync();
+                Task first = await Task.WhenAny(waitTask, Task.Delay(timeoutMs));
+                if (first != waitTask)
+                {
+                    if (taskStopped || stopped || cancellationToken.IsCancellationRequested)
+                    {
+                        // 用户停止了任务：取消回调已经尝试杀掉进程树；
+                        // 如果杀不掉，就按需求继续等待进程自己退出后再返回
+                        await waitTask;
+                        process.WaitForExit();
+                    }
+                    else
+                    {
+                        timedOut = true;
+                        KillProcessTree(process);
+                        await Task.WhenAny(waitTask, Task.Delay(3000));
+                        if (waitTask.IsCompleted)
+                        {
+                            process.WaitForExit();
+                        }
+                    }
                 }
                 else
                 {
+                    await waitTask;
                     // 无参 WaitForExit 会等待异步输出读取完毕，保证步骤里拿到完整输出
                     process.WaitForExit();
                 }
@@ -3036,7 +3598,12 @@ namespace WindowsPowerTools.Services
 
                 string final;
                 bool success;
-                if (timedOut)
+                if (taskStopped)
+                {
+                    final = Localization.T("AiAgentTerminated");
+                    success = false;
+                }
+                else if (timedOut)
                 {
                     final = string.Format(Localization.T("AiAgentTimeout"), timeoutMs / 1000.0);
                     success = false;
@@ -3063,7 +3630,10 @@ namespace WindowsPowerTools.Services
                         : Truncate(output.ToString(), AgentOutputLimit);
                 }
 
-                return $"命令：{command}\n{final}\n输出：\n{body}";
+                string reply = $"命令：{command}\n{final}\n输出：\n{body}";
+                return taskStopped || stopped
+                    ? AgentPowerShellStoppedPrefix + reply
+                    : reply;
             }
             catch (Exception ex)
             {
@@ -3277,6 +3847,33 @@ namespace WindowsPowerTools.Services
         private static JsonArray BuildTools(bool agentMode)
         {
             var tools = new JsonArray();
+            bool kernelEnabled = AppSettings.KernelEnabled;
+
+            void AddToolSchema(string name, string description, JsonObject properties, JsonArray required)
+            {
+                tools.Add(new JsonObject
+                {
+                    ["type"] = "function",
+                    ["function"] = new JsonObject
+                    {
+                        ["name"] = name,
+                        ["description"] = description,
+                        ["parameters"] = new JsonObject
+                        {
+                            ["type"] = "object",
+                            ["properties"] = properties,
+                            ["required"] = required,
+                        },
+                    },
+                });
+            }
+
+            // 当前时间工具在问答模式和 Agent 模式都可用
+            AddToolSchema(
+                "get_current_time",
+                "获取当前本地时间（含时区与星期）和 UTC 时间。涉及日期、时间、时效性判断时调用，不要凭记忆猜测。",
+                new JsonObject(),
+                new JsonArray());
 
             // 联网工具依赖 DeepSeek 官方接口，使用自定义请求地址时不提供
             if (IsDeepSeekProvider)
@@ -3357,14 +3954,96 @@ namespace WindowsPowerTools.Services
                 },
             });
 
+            AddToolSchema(
+                "tell_user",
+                "向用户展示最终结论，参数 message（要展示给用户的结论正文）。" +
+                "用户看不到你的思考过程、工具调用细节和直接输出的正文，所以任务完成时的结论必须用 tell_user 告诉用户。",
+                new JsonObject
+                {
+                    ["message"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["description"] = "给用户的结论，要完整、可直接阅读",
+                    },
+                },
+                new JsonArray { "message" });
+
+            AddToolSchema(
+                "create_plan",
+                "制定本轮对话自己的任务计划（创建或替换本轮当前计划）。参数 items 是按顺序排列的计划事项，每项一句话。" +
+                "开始执行前先快速判断：如果预计无法在 5 次工具调用内完成（web_search、web_fetch 不计入这 5 次），必须先调用本工具制定计划；" +
+                "之后按计划执行，并用 update_plan_status 更新完成状态。",
+                new JsonObject
+                {
+                    ["items"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["items"] = new JsonObject { ["type"] = "string" },
+                        ["description"] = "按顺序排列的计划事项列表",
+                    },
+                },
+                new JsonArray { "items" });
+
+            AddToolSchema(
+                "get_plan",
+                "获取本轮对话自己的计划事项及其完成状态。继续任务、不确定做到哪一步时先调用它。",
+                new JsonObject(),
+                new JsonArray());
+
+            AddToolSchema(
+                "get_last_plan",
+                "获取上一轮对话保存的计划事项及每项完成状态，用于新一轮接着上一轮的任务继续。" +
+                "可选参数 continue：传 true 时把上一轮的计划（含完成状态）拷贝一份作为本轮计划，会替换本轮当前计划；默认 false 只返回上一轮计划。",
+                new JsonObject
+                {
+                    ["continue"] = new JsonObject
+                    {
+                        ["type"] = "boolean",
+                        ["description"] = "true 时拷贝上一轮计划作为本轮计划，默认 false（只查询）",
+                    },
+                },
+                new JsonArray());
+
+            AddToolSchema(
+                "update_plan_status",
+                "更新一个或多个计划事项的完成状态。参数 updates 为数组，每项包含 id（计划事项编号）和 completed（true 已完成 / false 未完成）。" +
+                "完成一项就立刻调用一次、只更新刚完成的那一项；全部完成后也要把最后一项及时标记为已完成。",
+                new JsonObject
+                {
+                    ["updates"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["description"] = "要更新的计划事项列表",
+                        ["items"] = new JsonObject
+                        {
+                            ["type"] = "object",
+                            ["properties"] = new JsonObject
+                            {
+                                ["id"] = new JsonObject
+                                {
+                                    ["type"] = "integer",
+                                    ["description"] = "计划事项编号（get_plan / create_plan 返回的 id）",
+                                },
+                                ["completed"] = new JsonObject
+                                {
+                                    ["type"] = "boolean",
+                                    ["description"] = "true 标记为已完成，false 标记为未完成",
+                                },
+                            },
+                            ["required"] = new JsonArray { "id", "completed" },
+                        },
+                    },
+                },
+                new JsonArray { "updates" });
+
             tools.Add(new JsonObject
             {
                 ["type"] = "function",
                 ["function"] = new JsonObject
                 {
                     ["name"] = "finish_task",
-                    ["description"] = "任务全部完成时调用，标记本次 Agent 任务正常结束（这是任务结束的唯一标志）。" +
-                        "目标已达成、或确实无法继续并已向用户说明原因时调用；未调用视为任务尚未结束。",
+                    ["description"] = "强制：本轮对话的全部目标完成后，必须在结束前调用本工具，标记本次 Agent 任务正常结束（这是任务结束的唯一标志，不能省略）。" +
+                        "目标已达成、或确实无法继续并已向用户说明原因时调用；未调用视为任务尚未结束，界面会显示「继续任务」。",
                     ["parameters"] = new JsonObject
                     {
                         ["type"] = "object",
@@ -3464,6 +4143,12 @@ namespace WindowsPowerTools.Services
             void AddFileTool(
                 string name, string description, JsonObject properties, JsonArray required)
             {
+                // 内核开关关闭时，不给模型提供 use_kernel 选项
+                if (!kernelEnabled)
+                {
+                    properties.Remove("use_kernel");
+                }
+
                 tools.Add(new JsonObject
                 {
                     ["type"] = "function",
@@ -3496,7 +4181,9 @@ namespace WindowsPowerTools.Services
 
             AddFileTool(
                 "file_create",
-                "新建空文件或文件夹。use_kernel=true 时直接走内核模式；普通模式失败不会自动切换内核模式。",
+                kernelEnabled
+                    ? "新建空文件或文件夹。use_kernel=true 时直接走内核模式；普通模式失败不会自动切换内核模式。"
+                    : "新建空文件或文件夹。",
                 new JsonObject
                 {
                     ["path"] = new JsonObject
@@ -3519,7 +4206,9 @@ namespace WindowsPowerTools.Services
 
             AddFileTool(
                 "file_copy",
-                "复制或移动文件 / 文件夹到目标目录。use_kernel=true 时直接走内核模式；普通模式失败不会自动切换。",
+                kernelEnabled
+                    ? "复制或移动文件 / 文件夹到目标目录。use_kernel=true 时直接走内核模式；普通模式失败不会自动切换。"
+                    : "复制或移动文件 / 文件夹到目标目录。",
                 new JsonObject
                 {
                     ["sources"] = new JsonObject
@@ -3553,7 +4242,9 @@ namespace WindowsPowerTools.Services
 
             AddFileTool(
                 "file_delete",
-                "永久删除文件或文件夹（不进入回收站）。use_kernel=true 时对文件走内核强制删除；普通模式失败不会自动切换。",
+                kernelEnabled
+                    ? "永久删除文件或文件夹（不进入回收站）。use_kernel=true 时对文件走内核强制删除；普通模式失败不会自动切换。"
+                    : "永久删除文件或文件夹（不进入回收站）。",
                 new JsonObject
                 {
                     ["paths"] = new JsonObject
@@ -3684,8 +4375,8 @@ namespace WindowsPowerTools.Services
                 },
                 new JsonArray { "path" });
 
-            // 高级模式：追加内核驱动工具（由界面负责让用户确认加载驱动）
-            if (AppSettings.AdvancedMode)
+            // 内核开关开启时追加内核驱动工具（由界面负责让用户确认加载驱动）
+            if (AppSettings.KernelEnabled)
             {
                 void AddFunction(string name, string description, JsonObject properties, JsonArray required)
                 {
@@ -3923,6 +4614,13 @@ namespace WindowsPowerTools.Services
                         return await WebSearchAsync(key, args?["query"]?.GetValue<string>() ?? string.Empty);
                     case "web_fetch":
                         return await WebFetchAsync(key, args?["url"]?.GetValue<string>() ?? string.Empty);
+                    case "get_current_time":
+                    {
+                        DateTimeOffset now = DateTimeOffset.Now;
+                        return $"当前本地时间：{now:yyyy-MM-dd HH:mm:ss dddd}\n" +
+                            $"时区：{TimeZoneInfo.Local.Id}（UTC{now:zzz}）\n" +
+                            $"UTC 时间：{now.UtcDateTime:yyyy-MM-dd HH:mm:ss}";
+                    }
                     default:
                         return "未知工具：" + name;
                 }

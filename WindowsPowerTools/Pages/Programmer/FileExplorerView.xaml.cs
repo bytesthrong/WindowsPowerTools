@@ -1,4 +1,4 @@
-﻿﻿﻿﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -276,12 +276,9 @@ namespace WindowsPowerTools.Pages.Programmer
             ToolTipService.SetToolTip(RefreshButton, Localization.T("FileRefresh"));
             ToolTipService.SetToolTip(
                 DriverProtectInfoButton, Localization.T("DriverProtectInfoTooltip"));
-            ToolTipService.SetToolTip(PasteButton, Localization.T("FilePasteKernelTooltip"));
             ToolTipService.SetToolTip(CopyButton, Localization.T("FileCopyKernelTooltip"));
             ToolTipService.SetToolTip(CutButton, Localization.T("FileCutKernelTooltip"));
-            ToolTipService.SetToolTip(DeleteButton, Localization.T("FileDeleteKernelTooltip"));
-            ToolTipService.SetToolTip(ProtectButton, Localization.T("FileProtectTooltip"));
-            ToolTipService.SetToolTip(NewButton, Localization.T("FileNewTooltip"));
+            ApplyActionToolTips();
 
             if (CutModeCombo.SelectedIndex != _cutStrategy)
             {
@@ -291,6 +288,41 @@ namespace WindowsPowerTools.Pages.Programmer
             FileTable.ApplyLanguage();
             ApplyFilter();
             UpdateClipboardUi();
+        }
+
+        /// <summary>按内核开关刷新粘贴 / 删除 / 新建按钮的提示，关闭时不提内核快捷键。</summary>
+        private void ApplyActionToolTips()
+        {
+            if (AppSettings.KernelEnabled)
+            {
+                ToolTipService.SetToolTip(PasteButton, Localization.T("FilePasteKernelTooltip"));
+                ToolTipService.SetToolTip(DeleteButton, Localization.T("FileDeleteKernelTooltip"));
+                ToolTipService.SetToolTip(ProtectButton, Localization.T("FileProtectTooltip"));
+                ToolTipService.SetToolTip(NewButton, Localization.T("FileNewTooltip"));
+            }
+            else
+            {
+                ToolTipService.SetToolTip(PasteButton, Localization.T("FilePasteTooltipNormal"));
+                ToolTipService.SetToolTip(DeleteButton, Localization.T("FileDeleteTooltipNormal"));
+                ToolTipService.SetToolTip(NewButton, Localization.T("FileNewTooltipNormal"));
+            }
+        }
+
+        /// <summary>
+        /// 按内核开关刷新文件视图：关闭时隐藏文件保护、受保护信息入口和内核角标，
+        /// 受保护锁标也不再显示；复制、粘贴、删除、新建等普通操作保留。
+        /// </summary>
+        public void ApplyKernelVisibility()
+        {
+            bool kernel = AppSettings.KernelEnabled;
+            Visibility visibility = kernel ? Visibility.Visible : Visibility.Collapsed;
+            ProtectButton.Visibility = visibility;
+            DriverProtectInfoButton.Visibility = visibility;
+            _filterRunning = kernel && FileFilterService.IsRunning();
+            HideKernelBadges();
+            ApplyActionToolTips();
+            FileTable.RebuildRows();
+            UpdateActionButtons();
         }
 
         /// <summary>切到「文件」标签时把焦点交给列表，保证键入定位 / Ctrl 快捷键可直接使用。</summary>
@@ -305,7 +337,7 @@ namespace WindowsPowerTools.Pages.Programmer
         private void OnLoaded(object sender, RoutedEventArgs e)
         {
             ApplyLanguage();
-            _filterRunning = FileFilterService.IsRunning();
+            _filterRunning = AppSettings.KernelEnabled && FileFilterService.IsRunning();
 
             HookRootKeys();
             HookRawKeyboard();
@@ -325,7 +357,9 @@ namespace WindowsPowerTools.Pages.Programmer
             else
             {
                 // 驱动可能在其他页面或外部被加载：重新下发一次保存的保护路径
-                if (FileFilterService.IsRunning() && AppSettings.ProtectedFileRules.Count > 0)
+                if (AppSettings.KernelEnabled
+                    && FileFilterService.IsRunning()
+                    && AppSettings.ProtectedFileRules.Count > 0)
                 {
                     _ = Task.Run(FileFilterService.ReapplySavedPaths);
                 }
@@ -613,7 +647,8 @@ namespace WindowsPowerTools.Pages.Programmer
         /// <summary>按住 Ctrl 时在操作按钮右上角显示「内核」角标（提示会用驱动完成操作）。</summary>
         private void UpdateKernelBadge()
         {
-            bool show = IsLoaded
+            bool show = AppSettings.KernelEnabled
+                && IsLoaded
                 && Visibility == Visibility.Visible
                 && !_busy
                 && !IsSpecialView
@@ -1759,7 +1794,7 @@ namespace WindowsPowerTools.Pages.Programmer
             copyPath.KeyboardAcceleratorTextOverride = "Ctrl+Shift+C";
             flyout.Items.Add(copyPath);
 
-            bool kernel = IsKeyDown(VirtualKey.Control);
+            bool kernel = AppSettings.KernelEnabled && IsKeyDown(VirtualKey.Control);
             flyout.Items.Add(CreateMenuItem(
                 "FileCopy", "\uE8C8", () => SetClipboard(cut: false)));
             flyout.Items.Add(CreateMenuItem(
@@ -1790,7 +1825,7 @@ namespace WindowsPowerTools.Pages.Programmer
             flyout.Items.Add(compress);
             flyout.Items.Add(new MenuFlyoutSeparator());
 
-            if (!IsSpecialView)
+            if (AppSettings.KernelEnabled && !IsSpecialView)
             {
                 var unlock = CreateMenuItem(
                     "FileUnlockMenu", "\uE785", () => _ = UnlockSelectedAsync());
@@ -1800,16 +1835,19 @@ namespace WindowsPowerTools.Pages.Programmer
             }
 
             flyout.Items.Add(CreateMenuItem("FileDelete", "\uE74D", () => _ = DeleteSelectedAsync(useDriver: false)));
-            flyout.Items.Add(new MenuFlyoutSeparator());
-            flyout.Items.Add(CreateMenuItem(
-                "FileProtectFilterMenu",
-                "\uE72E",
-                () => _ = ProtectSelectedAsync(FileFilterService.ProtectMode.Filter)));
-            flyout.Items.Add(CreateMenuItem(
-                "FileProtectOccupyMenu",
-                "\uE72E",
-                () => _ = ProtectSelectedAsync(FileFilterService.ProtectMode.Occupy)));
-            flyout.Items.Add(CreateMenuItem("FileUnprotectMenu", "\uE785", () => _ = UnprotectSelectedAsync()));
+            if (AppSettings.KernelEnabled)
+            {
+                flyout.Items.Add(new MenuFlyoutSeparator());
+                flyout.Items.Add(CreateMenuItem(
+                    "FileProtectFilterMenu",
+                    "\uE72E",
+                    () => _ = ProtectSelectedAsync(FileFilterService.ProtectMode.Filter)));
+                flyout.Items.Add(CreateMenuItem(
+                    "FileProtectOccupyMenu",
+                    "\uE72E",
+                    () => _ = ProtectSelectedAsync(FileFilterService.ProtectMode.Occupy)));
+                flyout.Items.Add(CreateMenuItem("FileUnprotectMenu", "\uE785", () => _ = UnprotectSelectedAsync()));
+            }
         }
 
         private static MenuFlyoutItem CreateMenuItem(string textKey, string glyph, Action action)
@@ -2214,7 +2252,7 @@ namespace WindowsPowerTools.Pages.Programmer
                 return;
             }
 
-            bool useKernel = IsKeyDown(VirtualKey.Control);
+            bool useKernel = AppSettings.KernelEnabled && IsKeyDown(VirtualKey.Control);
             if (useKernel && !DriverClient.IsDriverRunning())
             {
                 if (!await ProcessExplorerView.EnsureKernelReadyAsync(XamlRoot))
@@ -2933,6 +2971,11 @@ namespace WindowsPowerTools.Pages.Programmer
             if (_busy)
             {
                 return;
+            }
+
+            if (forceKernel && !AppSettings.KernelEnabled)
+            {
+                forceKernel = false;
             }
 
             if (IsArchiveView)
@@ -4318,6 +4361,11 @@ namespace WindowsPowerTools.Pages.Programmer
 
         private async Task DeleteSelectedAsync(bool useDriver)
         {
+            if (useDriver && !AppSettings.KernelEnabled)
+            {
+                useDriver = false;
+            }
+
             if (_busy)
             {
                 return;
@@ -4592,6 +4640,11 @@ namespace WindowsPowerTools.Pages.Programmer
         private async Task ForceDeleteSelectedAsync(
             List<FileRecord> selected, bool initialConfirmed = false)
         {
+            if (!AppSettings.KernelEnabled)
+            {
+                return;
+            }
+
             List<FileRecord> files = selected.Where(record => !record.IsDirectory).ToList();
             int skippedFolders = selected.Count - files.Count;
 
@@ -4777,6 +4830,11 @@ namespace WindowsPowerTools.Pages.Programmer
         /// <summary>查找并关闭占用所选项目的所有用户态句柄（系统句柄只统计、不关闭）。</summary>
         private async Task UnlockSelectedAsync()
         {
+            if (!AppSettings.KernelEnabled)
+            {
+                return;
+            }
+
             if (IsSpecialView)
             {
                 return;
@@ -4911,6 +4969,11 @@ namespace WindowsPowerTools.Pages.Programmer
 
         private async Task ProtectSelectedAsync(FileFilterService.ProtectMode mode)
         {
+            if (!AppSettings.KernelEnabled)
+            {
+                return;
+            }
+
             if (IsArchiveView)
             {
                 ToastService.Show(Localization.T("FileSpecialViewUnsupported"));
@@ -5091,6 +5154,11 @@ namespace WindowsPowerTools.Pages.Programmer
 
         private async Task UnprotectSelectedAsync()
         {
+            if (!AppSettings.KernelEnabled)
+            {
+                return;
+            }
+
             if (IsArchiveView)
             {
                 ToastService.Show(Localization.T("FileSpecialViewUnsupported"));
@@ -5156,6 +5224,11 @@ namespace WindowsPowerTools.Pages.Programmer
 
         private async void ClearProtection_Click(object sender, RoutedEventArgs e)
         {
+            if (!AppSettings.KernelEnabled)
+            {
+                return;
+            }
+
             ContentDialog confirm = CreateDialog(
                 Localization.T("FileProtectClearTitle"),
                 Localization.T("FileProtectClearConfirm"),
@@ -5176,6 +5249,11 @@ namespace WindowsPowerTools.Pages.Programmer
         /// <summary>确保微过滤器已加载；未加载时先征得用户同意。</summary>
         private async Task<bool> EnsureFilterLoadedAsync()
         {
+            if (!AppSettings.KernelEnabled)
+            {
+                return false;
+            }
+
             if (FileFilterService.IsRunning())
             {
                 _filterRunning = true;
@@ -5283,6 +5361,11 @@ namespace WindowsPowerTools.Pages.Programmer
         /// </summary>
         private async Task<bool> ConfirmKernelRetryAsync(string operation, int failedCount)
         {
+            if (!AppSettings.KernelEnabled)
+            {
+                return false;
+            }
+
             ContentDialog dialog = CreateDialog(
                 Localization.T("FileKernelRetryTitle"),
                 string.Format(
@@ -5296,8 +5379,9 @@ namespace WindowsPowerTools.Pages.Programmer
         /// <summary>内核模式重试前确认驱动可用；未加载时走统一的加载确认流程。</summary>
         private async Task<bool> EnsureKernelRetryReadyAsync()
         {
-            return DriverClient.IsDriverRunning()
-                || await ProcessExplorerView.EnsureKernelReadyAsync(XamlRoot);
+            return AppSettings.KernelEnabled
+                && (DriverClient.IsDriverRunning()
+                    || await ProcessExplorerView.EnsureKernelReadyAsync(XamlRoot));
         }
 
         // ------------------------------------------------------------------

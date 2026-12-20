@@ -1,4 +1,4 @@
-﻿﻿﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -189,6 +189,15 @@ namespace WindowsPowerTools.Pages.Programmer
             _searchTimer?.Stop();
             WindowTable.ApplyLanguage();
             ApplyFilter();
+        }
+
+        /// <summary>按内核开关刷新窗口视图：关闭时收起可能还开着的菜单。</summary>
+        public void ApplyKernelVisibility()
+        {
+            if (!AppSettings.KernelEnabled)
+            {
+                CloseContextMenu();
+            }
         }
 
         private void StartRefreshTimer()
@@ -949,6 +958,7 @@ namespace WindowsPowerTools.Pages.Programmer
             }
 
             var flyout = new MenuFlyout();
+            bool kernel = AppSettings.KernelEnabled;
 
             var state = new MenuFlyoutSubItem
             {
@@ -965,8 +975,12 @@ namespace WindowsPowerTools.Pages.Programmer
                 () => ApplyState(window, WindowShowState.Minimize, "WindowStateMinimize")));
             flyout.Items.Add(state);
 
-            flyout.Items.Add(CreateMenuItem("WindowZOrder", "\uE8CB",
-                () => _ = ShowBandDialogAsync(new List<WindowInfo> { window })));
+            if (kernel)
+            {
+                flyout.Items.Add(CreateMenuItem("WindowZOrder", "\uE8CB",
+                    () => _ = ShowBandDialogAsync(new List<WindowInfo> { window })));
+            }
+
             flyout.Items.Add(CreateMenuItem("WindowSendSignal", "\uE8BD",
                 () => _ = ShowSignalDialogAsync(window)));
             flyout.Items.Add(CreateMenuItem("WindowSendCloseEvent", "\uE711",
@@ -1002,6 +1016,7 @@ namespace WindowsPowerTools.Pages.Programmer
         private void ShowMultiWindowMenu(List<WindowInfo> targets, Windows.Foundation.Point menuPosition)
         {
             var flyout = new MenuFlyout();
+            bool kernel = AppSettings.KernelEnabled;
 
             var state = new MenuFlyoutSubItem
             {
@@ -1018,8 +1033,12 @@ namespace WindowsPowerTools.Pages.Programmer
                 () => ApplyStateMany(targets, WindowShowState.Minimize, "WindowStateMinimize")));
             flyout.Items.Add(state);
 
-            flyout.Items.Add(CreateMenuItem("WindowZOrder", "\uE8CB",
-                () => _ = ShowBandDialogAsync(targets)));
+            if (kernel)
+            {
+                flyout.Items.Add(CreateMenuItem("WindowZOrder", "\uE8CB",
+                    () => _ = ShowBandDialogAsync(targets)));
+            }
+
             flyout.Items.Add(CreateMenuItem("WindowSendSignal", "\uE8BD",
                 () => _ = ShowSignalDialogAsync(targets)));
             flyout.Items.Add(CreateMenuItem("WindowFlash", "\uE7E7",
@@ -1109,7 +1128,7 @@ namespace WindowsPowerTools.Pages.Programmer
         /// <summary>“修改 Z 序”弹窗：选择 ZBID 层级后由内核驱动应用到窗口。</summary>
         private async Task ShowBandDialogAsync(List<WindowInfo> windows)
         {
-            if (windows.Count == 0)
+            if (windows.Count == 0 || !AppSettings.KernelEnabled)
             {
                 return;
             }
@@ -1261,6 +1280,11 @@ namespace WindowsPowerTools.Pages.Programmer
         /// <summary>Delete / Ctrl+Delete：关闭选中的窗口（Ctrl 用内核结束所属进程）。</summary>
         private async Task DeleteSelectedWindowsAsync(bool useDriver)
         {
+            if (useDriver && !AppSettings.KernelEnabled)
+            {
+                useDriver = false;
+            }
+
             List<WindowInfo> windows = WindowTable.SelectedItems.OfType<WindowInfo>().ToList();
             if (windows.Count == 0)
             {

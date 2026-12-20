@@ -193,6 +193,12 @@
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 
+                <NavigationViewItem x:Name="IsolationNavItem" Tag="isolation" CornerRadius="8" Margin="4,2" Visibility="Collapsed">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE72E;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
                 <NavigationViewItem x:Name="AiNavItem" Tag="ai" CornerRadius="8" Margin="4,2">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE8BD;" />
